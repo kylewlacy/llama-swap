@@ -49,16 +49,18 @@ cmd: |
   --cache-type-k q8_0
 ```
 
-## The three built-in macros
+## The built-in macros
 
 | macro | expands to | available in |
 | --- | --- | --- |
 | `${PORT}` | a free port assigned to this model, starting at `startPort` (default 5800) | `cmd`, and anywhere else in the model once `cmd` uses it |
 | `${MODEL_ID}` | the model's key from the `models` map | anywhere in the model, and in global macros |
 | `${PID}` | the upstream process id | `cmdStop` only |
+| `${OLD_CAPACITY}` | the model's current capacity in the pool | `models.*.resize` commands only |
+| `${NEW_CAPACITY}` | the model's target capacity in the pool | `models.*.resize` commands only |
 
-These names are reserved — you cannot define a macro called `PORT`, `PID` or
-`MODEL_ID`.
+These names are reserved — you cannot define a macro called `PORT`, `PID`,
+`MODEL_ID`, `OLD_CAPACITY` or `NEW_CAPACITY`.
 
 ## `proxy`: when you need it
 

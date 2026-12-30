@@ -207,6 +207,11 @@ The scheduler also supplies read-only in-flight request counts for each model.
 Matrix and capacity use those counts to prefer evictions that preserve busy
 models.
 
+Planners that resize model capacities (the capacity router) also implement the
+optional `ResizePlanner` and `Lifecycle` interfaces in the same package.
+`PlanFor` returns the shrink and grow operations around a request, and
+`ResizeDone` reports their results from the resize command goroutine.
+
 The reason it must not log is that it is a _speculative_ query — "what would we
 evict if we started this swap right now?" — called far more often than swaps
 actually happen. The scheduler calls it once per incoming request, and then

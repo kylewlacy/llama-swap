@@ -38,6 +38,7 @@ type baseRouter struct {
 	processes map[string]process.Process
 	logger    *logmon.Monitor
 	schedule  scheduler.Scheduler
+	planner   scheduler.Swapper
 
 	// shutdownCtx governs the request machinery: cancelling it tells grant()
 	// and ServeHTTP to stop granting and reject callers. It is deliberately
@@ -94,6 +95,7 @@ func newBaseRouter(
 		config:      conf,
 		processes:   processes,
 		logger:      logger,
+		planner:     planner,
 		shutdownCtx: shutdownCtx,
 		shutdownFn:  shutdownFn,
 		procCtx:     procCtx,
@@ -204,7 +206,7 @@ func (b *baseRouter) SetStartGate(gate func(modelID string) error) {
 }
 
 // StartSwap implements scheduler.Effects, launching the swap goroutine.
-func (b *baseRouter) StartSwap(modelID string, generation uint64, evict []string) func() {
+func (b *baseRouter) StartSwap(modelID string, generation uint64, evict []string, plan scheduler.ResizePlan) func() {
 	ctx, cancel := context.WithCancel(b.shutdownCtx)
 	done := make(chan struct{})
 	go func() {
@@ -215,7 +217,7 @@ func (b *baseRouter) StartSwap(modelID string, generation uint64, evict []string
 				return
 			}
 		}
-		b.doSwap(ctx, modelID, generation, evict)
+		b.doSwap(ctx, modelID, generation, evict, plan)
 	}()
 	return func() {
 		cancel()
@@ -305,7 +307,7 @@ func (b *baseRouter) lateRequests(modelID string) *lateRequests {
 	return late.(*lateRequests)
 }
 
-func (b *baseRouter) doSwap(ctx context.Context, modelID string, generation uint64, toStop []string) {
+func (b *baseRouter) doSwap(ctx context.Context, modelID string, generation uint64, toStop []string, plan scheduler.ResizePlan) {
 	timeout := b.healthCheckTimeout()
 
 	var wg sync.WaitGroup
@@ -328,6 +330,11 @@ func (b *baseRouter) doSwap(ctx context.Context, modelID string, generation uint
 	if ctx.Err() != nil {
 		return
 	}
+	resizeErr := b.runResizeOps(ctx, plan.Before)
+	if ctx.Err() != nil {
+		b.abortResizeOps(plan.After, ctx.Err())
+		return
+	}
 
 	// EnsureReady rather than a State() check followed by Run: the router must
 	// not assume anything about the process. Deciding out here means acting on
@@ -340,6 +347,17 @@ func (b *baseRouter) doSwap(ctx context.Context, modelID string, generation uint
 	if err != nil && ctx.Err() == nil {
 		// Cancellation during unload or shutdown is expected.
 		b.logger.Warnf("%s: starting %s failed: %v", b.name, modelID, err)
+	}
+	switch {
+	case resizeErr != nil:
+		b.abortResizeOps(plan.After, resizeErr)
+	case err != nil:
+		b.abortResizeOps(plan.After, err)
+	default:
+		b.runResizeOps(ctx, plan.After)
+		if ctx.Err() != nil {
+			return
+		}
 	}
 
 	b.reportSwapDone(ctx, modelID, generation, err)

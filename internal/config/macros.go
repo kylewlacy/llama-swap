@@ -63,7 +63,7 @@ func validateMacro(name string, value any) error {
 	}
 
 	switch name {
-	case "PID", "PORT", "MODEL_ID":
+	case "PID", "PORT", "MODEL_ID", "OLD_CAPACITY", "NEW_CAPACITY":
 		return fmt.Errorf("macro name '%s' is reserved", name)
 	}
 
@@ -227,6 +227,21 @@ func stripRawCommandComments(model map[string]any) {
 			model[field] = StripComments(value)
 		}
 	}
+	resize, ok := model["resize"].(map[string]any)
+	if !ok {
+		return
+	}
+	for _, value := range resize {
+		commands, ok := value.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, field := range []string{"resizeCmd", "growCmd", "shrinkCmd"} {
+			if command, ok := commands[field].(string); ok {
+				commands[field] = StripComments(command)
+			}
+		}
+	}
 }
 
 func rawStartPort(raw map[string]any) (int, error) {
@@ -371,6 +386,15 @@ func validateMacroUses(value any, path, modelID, fieldPath string, allowPID bool
 				continue
 			}
 			if modelID != "" {
+				if isResizeCommandField(fieldPath) {
+					if macroName == "OLD_CAPACITY" || macroName == "NEW_CAPACITY" {
+						continue
+					}
+					if macroName == "PORT" || macroName == "MODEL_ID" {
+						return fmt.Errorf("macro '${%s}' should have been substituted in %s.%s", macroName, modelID, fieldPath)
+					}
+					return fmt.Errorf("unknown macro '${%s}' found in %s.%s", macroName, modelID, fieldPath)
+				}
 				switch fieldPath {
 				case "cmd", "cmdStop", "proxy", "checkEndpoint", "filters.stripParams", "name", "description":
 					if macroName == "PORT" || macroName == "MODEL_ID" {
@@ -421,6 +445,17 @@ func validateMacroUses(value any, path, modelID, fieldPath string, allowPID bool
 		// Scalar types don't contain macros
 		return nil
 	}
+}
+
+// isResizeCommandField reports whether a model field path is one of the
+// resize commands where OLD_CAPACITY and NEW_CAPACITY survive load time.
+func isResizeCommandField(fieldPath string) bool {
+	if !strings.HasPrefix(fieldPath, "resize.") {
+		return false
+	}
+	return strings.HasSuffix(fieldPath, ".resizeCmd") ||
+		strings.HasSuffix(fieldPath, ".growCmd") ||
+		strings.HasSuffix(fieldPath, ".shrinkCmd")
 }
 
 // substituteMacroInValue recursively substitutes a single macro in a value structure

@@ -102,7 +102,7 @@ models:
 		var total int64
 		for _, id := range ids {
 			require.Equal(t, process.StateReady, running[id])
-			total += cfg.Models[id].Capacities["ram"]
+			total += cfg.Models[id].Capacities["ram"].Min
 		}
 		require.LessOrEqual(t, total, cfg.Routing.Router.Settings.Capacity.Pools["ram"])
 	}

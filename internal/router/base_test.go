@@ -45,7 +45,7 @@ func TestBaseRouter_ReloadReleasesProcessMonitors(t *testing.T) {
 				conf.Routing.Router.Use = "capacity"
 				conf.Routing.Router.Settings.Capacity = &config.CapacityConfig{Pools: map[string]int64{"ram": 1}}
 				model := conf.Models["a"]
-				model.Capacities = map[string]int64{"ram": 1}
+				model.Capacities = map[string]config.CapacitySpec{"ram": {Min: 1, Max: 1}}
 				conf.Models["a"] = model
 			}
 			before := runtime.NumGoroutine()
@@ -212,7 +212,7 @@ func TestBaseRouter_CancelSwapDuringEviction(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		b.doSwap(ctx, "target", 1, []string{"victim"})
+		b.doSwap(ctx, "target", 1, []string{"victim"}, scheduler.ResizePlan{})
 	}()
 	waitSignal(t, victim.stopStarted, "eviction started")
 
@@ -243,7 +243,7 @@ func TestBaseRouter_CancelSwapJoinsGoroutine(t *testing.T) {
 			}
 			t.Cleanup(b.shutdownFn)
 			t.Cleanup(b.procCancel)
-			cancel := b.StartSwap("a", 1, nil)
+			cancel := b.StartSwap("a", 1, nil, scheduler.ResizePlan{})
 			waitSignal(t, p.runStarted, "swap started")
 			done := make(chan struct{})
 			go func() {
