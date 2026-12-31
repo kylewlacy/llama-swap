@@ -41,3 +41,10 @@ archives:
       - goos: windows
         formats:
           - zip
+
+release:
+  # Semver prerelease tags (v0.0.0-main.<shortsha>) are marked prerelease and
+  # are named after the short commit SHA. Normal vNNN tags keep the tag name.
+  prerelease: auto
+  name_template: "{{ if .Prerelease }}{{ .ShortCommit }}{{ else }}{{ .Tag }}{{ end }}"
+  make_latest: "{{ if .Prerelease }}false{{ else }}true{{ end }}"
