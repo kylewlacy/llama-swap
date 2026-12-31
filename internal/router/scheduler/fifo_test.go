@@ -90,10 +90,12 @@ func (f *fakeEffects) RunningModels() map[string]process.ProcessState {
 	return out
 }
 
-func (f *fakeEffects) StartSwap(modelID string, generation uint64, evict []string) func() {
+func (f *fakeEffects) StartSwap(modelID string, generation uint64, evict []string, _ ResizePlan) func() {
 	f.starts = append(f.starts, startRec{model: modelID, generation: generation, evict: evict})
 	return func() { f.cancelled[generation] = true }
 }
+
+func (f *fakeEffects) StartResize(ResizePlan) {}
 
 // swapDone returns a completion for the most recently started swap of modelID.
 func (f *fakeEffects) swapDone(modelID string, err error) SwapDone {

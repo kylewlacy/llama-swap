@@ -34,14 +34,45 @@ const capacityRouting = `routing:
         pools: {ram: 10, gpu0: 8}
 `
 
+const resizableModels = `contentionTTL: 30
+models:
+  main:
+    cmd: echo main --port ${PORT}
+    macros:
+      flag: tuned
+    capacities:
+      vram: {min: 40, max: 80}
+      ram: {min: 1, max: 2}
+    resize:
+      vram:
+        resizeCmd: "resize --old ${OLD_CAPACITY} --new ${NEW_CAPACITY} --port ${PORT} --model ${MODEL_ID} --flag ${flag}"
+      ram:
+        growCmd: "grow ${OLD_CAPACITY} ${NEW_CAPACITY}"
+        shrinkCmd: "shrink ${OLD_CAPACITY} ${NEW_CAPACITY}"
+    evict_cost: 5
+    contentionTTL: 0
+  embed:
+    cmd: echo embed --port ${PORT}
+    capacities:
+      vram: 10
+`
+
+const resizableRouting = `routing:
+  router:
+    use: capacity
+    settings:
+      capacity:
+        pools: {vram: 96, ram: 4}
+`
+
 // TestConfig_Capacity checks pool requirements and zero-usage, zero-cost defaults.
 func TestConfig_Capacity(t *testing.T) {
 	cfg, err := LoadConfigFromReader(strings.NewReader(capacityModels + capacityRouting))
 	require.NoError(t, err)
 	require.Equal(t, "capacity", cfg.Routing.Router.Use)
 	require.Equal(t, map[string]int64{"ram": 10, "gpu0": 8}, cfg.Routing.Router.Settings.Capacity.Pools)
-	require.Equal(t, map[string]int64{"ram": 4, "gpu0": 2}, cfg.Models["a"].Capacities)
-	require.Zero(t, cfg.Models["b"].Capacities["gpu0"])
+	require.Equal(t, map[string]CapacitySpec{"ram": {Min: 4, Max: 4}, "gpu0": {Min: 2, Max: 2}}, cfg.Models["a"].Capacities)
+	require.Zero(t, cfg.Models["b"].Capacities["gpu0"].Max)
 	require.Equal(t, int64(10), cfg.Models["b"].EvictCost)
 	require.Empty(t, cfg.Groups)
 	require.Empty(t, cfg.Routing.Router.Settings.Groups)
@@ -52,7 +83,64 @@ func TestConfig_Capacity(t *testing.T) {
 		cfg, err := LoadConfigFromReader(strings.NewReader(input + capacityRouting))
 		require.NoError(t, err)
 		require.Zero(t, cfg.Models["a"].EvictCost)
-		require.Zero(t, cfg.Models["a"].Capacities["ram"])
+		require.Zero(t, cfg.Models["a"].Capacities["ram"].Max)
+	}
+}
+
+// TestConfig_CapacityResizeContention checks ranged capacities, resize
+// commands, macro expansion, and contentionTTL inheritance and override.
+func TestConfig_CapacityResizeContention(t *testing.T) {
+	cfg, err := LoadConfigFromReader(strings.NewReader(resizableModels + resizableRouting))
+	require.NoError(t, err)
+	require.Equal(t, 30, cfg.ContentionTTL)
+	main := cfg.Models["main"]
+	require.Equal(t, CapacitySpec{Min: 40, Max: 80}, main.Capacities["vram"])
+	require.Equal(t, CapacitySpec{Min: 1, Max: 2}, main.Capacities["ram"])
+	require.Equal(t, 0, main.ContentionTTL)
+	require.Equal(t, 30, cfg.Models["embed"].ContentionTTL)
+	require.Equal(t, "resize --old ${OLD_CAPACITY} --new ${NEW_CAPACITY} --port 5801 --model main --flag tuned", main.Resize["vram"].ResizeCmd)
+	require.Equal(t, "grow ${OLD_CAPACITY} ${NEW_CAPACITY}", main.Resize["ram"].GrowCmd)
+	require.Equal(t, "shrink ${OLD_CAPACITY} ${NEW_CAPACITY}", main.Resize["ram"].ShrinkCmd)
+
+	// An omitted contentionTTL inherits the top-level value; an explicit 0
+	// disables contention unloading for that model.
+	cfg, err = LoadConfigFromReader(strings.NewReader(strings.Replace(resizableModels, "    contentionTTL: 0\n", "", 1) + resizableRouting))
+	require.NoError(t, err)
+	require.Equal(t, 30, cfg.Models["main"].ContentionTTL)
+}
+
+// TestConfig_CapacityResizeValidation covers malformed ranges, resize
+// commands, and contention settings.
+func TestConfig_CapacityResizeValidation(t *testing.T) {
+	for _, tc := range []struct{ name, from, to, want string }{
+		{"range missing max", "vram: {min: 40, max: 80}", "vram: {min: 40}", "must set both min and max"},
+		{"range unknown key", "vram: {min: 40, max: 80}", "vram: {min: 40, max: 80, step: 1}", "unknown capacity setting"},
+		{"range fraction min", "vram: {min: 40, max: 80}", "vram: {min: 40.5, max: 80}", "must be an integer"},
+		{"range string max", "vram: {min: 40, max: 80}", "vram: {min: 40, max: '80'}", "must be an integer"},
+		{"range null", "vram: {min: 40, max: 80}", "vram: null", "must be an integer or a {min, max} mapping"},
+		{"range array", "vram: {min: 40, max: 80}", "vram: [40, 80]", "must be an integer or a {min, max} mapping"},
+		{"range negative", "vram: {min: 40, max: 80}", "vram: {min: -1, max: 80}", "must be a nonnegative integer"},
+		{"range reversed", "vram: {min: 40, max: 80}", "vram: {min: 80, max: 40}", "exceeds max"},
+		{"range above pool", "vram: {min: 40, max: 80}", "vram: {min: 40, max: 100}", "exceeds total"},
+		{"range without resize", "    resize:\n      vram:\n        resizeCmd: \"resize --old ${OLD_CAPACITY} --new ${NEW_CAPACITY} --port ${PORT} --model ${MODEL_ID} --flag ${flag}\"\n      ram:\n        growCmd: \"grow ${OLD_CAPACITY} ${NEW_CAPACITY}\"\n        shrinkCmd: \"shrink ${OLD_CAPACITY} ${NEW_CAPACITY}\"\n", "", "requires a resize."},
+		{"resize unknown pool", "      ram:\n        growCmd: \"grow ${OLD_CAPACITY} ${NEW_CAPACITY}\"\n        shrinkCmd: \"shrink ${OLD_CAPACITY} ${NEW_CAPACITY}\"", "      typo:\n        growCmd: \"grow\"\n        shrinkCmd: \"shrink\"", "has no matching capacities"},
+		{"resize fixed capacity", "      ram: {min: 1, max: 2}", "      ram: 2", "requires a capacities.ram range with min < max"},
+		{"resize both forms", "        resizeCmd: \"resize --old ${OLD_CAPACITY} --new ${NEW_CAPACITY} --port ${PORT} --model ${MODEL_ID} --flag ${flag}\"", "        resizeCmd: \"resize\"\n        growCmd: \"grow\"\n        shrinkCmd: \"shrink\"", "must set either resizeCmd or growCmd and shrinkCmd"},
+		{"resize grow only", "        growCmd: \"grow ${OLD_CAPACITY} ${NEW_CAPACITY}\"\n        shrinkCmd: \"shrink ${OLD_CAPACITY} ${NEW_CAPACITY}\"", "        growCmd: \"grow ${OLD_CAPACITY} ${NEW_CAPACITY}\"", "must set resizeCmd or both growCmd and shrinkCmd"},
+		{"resize unknown setting", "        growCmd: \"grow ${OLD_CAPACITY} ${NEW_CAPACITY}\"", "        resizeCommand: \"grow\"", "unknown resize setting"},
+		{"resize non-string", "        growCmd: \"grow ${OLD_CAPACITY} ${NEW_CAPACITY}\"", "        growCmd: 42", "must be a string"},
+		{"resize unknown macro", "        resizeCmd: \"resize --old ${OLD_CAPACITY} --new ${NEW_CAPACITY} --port ${PORT} --model ${MODEL_ID} --flag ${flag}\"", "        resizeCmd: \"resize ${UNKNOWN}\"", "unknown macro '${UNKNOWN}'"},
+		{"global contentionTTL negative", "contentionTTL: 30", "contentionTTL: -1", "contentionTTL must be >= 0"},
+		{"global contentionTTL fraction", "contentionTTL: 30", "contentionTTL: 1.5", "contentionTTL"},
+		{"model contentionTTL negative", "    contentionTTL: 0", "    contentionTTL: -1", "contentionTTL must be a nonnegative integer"},
+		{"model contentionTTL fraction", "    contentionTTL: 0", "    contentionTTL: 1.5", "contentionTTL must be an integer"},
+		{"reserved macro OLD_CAPACITY", "macros:\n      flag: tuned", "macros:\n      OLD_CAPACITY: 1\n      flag: tuned", "reserved"},
+		{"reserved macro NEW_CAPACITY", "macros:\n      flag: tuned", "macros:\n      NEW_CAPACITY: 1\n      flag: tuned", "reserved"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := LoadConfigFromReader(strings.NewReader(strings.Replace(resizableModels+resizableRouting, tc.from, tc.to, 1)))
+			require.ErrorContains(t, err, tc.want)
+		})
 	}
 }
 
@@ -106,7 +194,8 @@ func TestConfig_CapacityValidation(t *testing.T) {
 	_, err := LoadConfigFromReader(strings.NewReader(capacityModels + capacityRouting + "groups: {}"))
 	require.ErrorContains(t, err, "legacy top-level")
 	err = ValidateCapacity(&CapacityConfig{Pools: map[string]int64{"ram": math.MaxInt64}}, map[string]ModelConfig{
-		"a": {Capacities: map[string]int64{"ram": math.MaxInt64}}, "b": {Capacities: map[string]int64{"ram": 1}},
+		"a": {Capacities: map[string]CapacitySpec{"ram": {Min: math.MaxInt64, Max: math.MaxInt64}}},
+		"b": {Capacities: map[string]CapacitySpec{"ram": {Min: 1, Max: 1}}},
 	})
 	require.ErrorContains(t, err, "sum of capacities")
 	_, err = LoadConfigFromReader(strings.NewReader(strings.Replace(capacityModels, "evict_cost: 1\n", "evict_cost: 9223372036854775807\n", 1) + capacityRouting))
@@ -194,6 +283,13 @@ func TestConfig_CapacitySchema(t *testing.T) {
 		{"legacy group", capacityModels + "groups: {g: {members: [a,b]}}", true},
 		{"legacy matrix compatible", capacityModels + "matrix: {vars: {a: a}, sets: {s: a}}", true},
 		{"inactive matrix compatible", capacityModels + "routing: {router: {use: group, settings: {groups: {}, matrix: {vars: {a: a}, sets: {s: a}}}}}", true},
+		{"ranged capacity", strings.Replace(capacityModels, "capacities: {ram: 4, gpu0: 2}", "capacities: {ram: {min: 4, max: 4}, gpu0: 2}", 1) + capacityRouting, true},
+		{"ranged capacity with resize", strings.Replace(capacityModels, "    capacities: {ram: 4, gpu0: 2}\n", "    capacities: {ram: {min: 2, max: 4}, gpu0: 2}\n    resize:\n      ram:\n        resizeCmd: \"resize ${OLD_CAPACITY} ${NEW_CAPACITY}\"\n", 1) + capacityRouting, true},
+		{"ranged capacity missing max", strings.Replace(capacityModels, "capacities: {ram: 4, gpu0: 2}", "capacities: {ram: {min: 2}, gpu0: 2}", 1) + capacityRouting, false},
+		{"resize both forms schema", strings.Replace(capacityModels, "    capacities: {ram: 4, gpu0: 2}\n", "    capacities: {ram: {min: 2, max: 4}, gpu0: 2}\n    resize:\n      ram:\n        resizeCmd: \"resize\"\n        growCmd: \"grow\"\n        shrinkCmd: \"shrink\"\n", 1) + capacityRouting, false},
+		{"contentionTTL", capacityModels + capacityRouting + "contentionTTL: 5\n", true},
+		{"negative contentionTTL", capacityModels + capacityRouting + "contentionTTL: -1\n", false},
+		{"model contentionTTL", strings.Replace(capacityModels, "    evict_cost: 1\n", "    evict_cost: 1\n    contentionTTL: 0\n", 1) + capacityRouting, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var instance any

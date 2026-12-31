@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/config"
+	"github.com/mostlygeek/llama-swap/internal/event"
 	"github.com/mostlygeek/llama-swap/internal/hint"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
 	"github.com/mostlygeek/llama-swap/internal/process"
@@ -38,6 +39,7 @@ type baseRouter struct {
 	processes map[string]process.Process
 	logger    *logmon.Monitor
 	schedule  scheduler.Scheduler
+	planner   scheduler.Swapper
 
 	// shutdownCtx governs the request machinery: cancelling it tells grant()
 	// and ServeHTTP to stop granting and reject callers. It is deliberately
@@ -61,6 +63,10 @@ type baseRouter struct {
 	evictionsCh chan evictionsReq
 	swapDoneCh  chan scheduler.SwapDone
 	serveDoneCh chan scheduler.ServeDoneEvent
+	// processStoppedCh carries self-stopped models (TTL, crash) to the run loop
+	// so resizing planners can rebalance freed capacity.
+	processStoppedCh  chan string
+	processStopCancel context.CancelFunc
 
 	runDone chan struct{}
 
@@ -94,6 +100,7 @@ func newBaseRouter(
 		config:      conf,
 		processes:   processes,
 		logger:      logger,
+		planner:     planner,
 		shutdownCtx: shutdownCtx,
 		shutdownFn:  shutdownFn,
 		procCtx:     procCtx,
@@ -112,6 +119,24 @@ func newBaseRouter(
 		return nil, err
 	}
 	b.schedule = sched
+	if _, ok := planner.(scheduler.ResizePlanner); ok {
+		b.processStoppedCh = make(chan string, 64)
+		b.processStopCancel = event.On(func(ev swaputil.ProcessStateChangeEvent) {
+			if ev.NewState != string(process.StateStopped) {
+				return
+			}
+			if _, ok := b.processes[ev.ProcessName]; !ok {
+				return
+			}
+			if b.shuttingDown.Load() {
+				return
+			}
+			select {
+			case b.processStoppedCh <- ev.ProcessName:
+			case <-b.shutdownCtx.Done():
+			}
+		})
+	}
 	return b, nil
 }
 
@@ -152,6 +177,10 @@ func (b *baseRouter) run() {
 
 		case ev := <-b.serveDoneCh:
 			b.schedule.OnServeDone(ev)
+
+		case id := <-b.processStoppedCh:
+			b.schedule.OnProcessStopped(id)
+			b.notifyProcessed()
 		}
 	}
 }
@@ -204,7 +233,7 @@ func (b *baseRouter) SetStartGate(gate func(modelID string) error) {
 }
 
 // StartSwap implements scheduler.Effects, launching the swap goroutine.
-func (b *baseRouter) StartSwap(modelID string, generation uint64, evict []string) func() {
+func (b *baseRouter) StartSwap(modelID string, generation uint64, evict []string, plan scheduler.ResizePlan) func() {
 	ctx, cancel := context.WithCancel(b.shutdownCtx)
 	done := make(chan struct{})
 	go func() {
@@ -215,7 +244,7 @@ func (b *baseRouter) StartSwap(modelID string, generation uint64, evict []string
 				return
 			}
 		}
-		b.doSwap(ctx, modelID, generation, evict)
+		b.doSwap(ctx, modelID, generation, evict, plan)
 	}()
 	return func() {
 		cancel()
@@ -305,7 +334,7 @@ func (b *baseRouter) lateRequests(modelID string) *lateRequests {
 	return late.(*lateRequests)
 }
 
-func (b *baseRouter) doSwap(ctx context.Context, modelID string, generation uint64, toStop []string) {
+func (b *baseRouter) doSwap(ctx context.Context, modelID string, generation uint64, toStop []string, plan scheduler.ResizePlan) {
 	timeout := b.healthCheckTimeout()
 
 	var wg sync.WaitGroup
@@ -328,6 +357,11 @@ func (b *baseRouter) doSwap(ctx context.Context, modelID string, generation uint
 	if ctx.Err() != nil {
 		return
 	}
+	resizeErr := b.runResizeOps(ctx, plan.Before)
+	if ctx.Err() != nil {
+		b.abortResizeOps(plan.After, ctx.Err())
+		return
+	}
 
 	// EnsureReady rather than a State() check followed by Run: the router must
 	// not assume anything about the process. Deciding out here means acting on
@@ -340,6 +374,17 @@ func (b *baseRouter) doSwap(ctx context.Context, modelID string, generation uint
 	if err != nil && ctx.Err() == nil {
 		// Cancellation during unload or shutdown is expected.
 		b.logger.Warnf("%s: starting %s failed: %v", b.name, modelID, err)
+	}
+	switch {
+	case resizeErr != nil:
+		b.abortResizeOps(plan.After, resizeErr)
+	case err != nil:
+		b.abortResizeOps(plan.After, err)
+	default:
+		b.runResizeOps(ctx, plan.After)
+		if ctx.Err() != nil {
+			return
+		}
 	}
 
 	b.reportSwapDone(ctx, modelID, generation, err)
@@ -356,6 +401,11 @@ func (b *baseRouter) reportSwapDone(ctx context.Context, modelID string, generat
 
 func (b *baseRouter) handleShutdown(req shutdownReq) {
 	shutdownErr := fmt.Errorf("%s is shutting down", b.name)
+
+	if b.processStopCancel != nil {
+		b.processStopCancel()
+		b.processStopCancel = nil
+	}
 
 	// Cancel shutdownCtx first so any waiter that is currently parked on
 	// its respond channel can exit via its own shutdownCtx.Done() branch.

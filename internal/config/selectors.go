@@ -166,7 +166,7 @@ func validateSpilloverCoexistence(config Config, selectorID string, targets []st
 		for pool, total := range capacity.Pools {
 			var used int64
 			for _, target := range targets {
-				used += config.Models[target].Capacities[pool]
+				used += config.Models[target].Capacities[pool].Min
 			}
 			if used > total {
 				return fmt.Errorf("selectors.%s spillover targets exceed capacity total in pool %q", selectorID, pool)

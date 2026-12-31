@@ -223,6 +223,7 @@ type Config struct {
 	Performance        PerformanceConfig `yaml:"performance"`
 	HelpAgent          HelpAgentConfig   `yaml:"helpagent"`
 	GlobalTTL          int               `yaml:"globalTTL"`
+	ContentionTTL      int               `yaml:"contentionTTL"`
 	UnloadTimeout      int               `yaml:"unloadTimeout"`
 
 	Models    map[string]ModelConfig    `yaml:"models"` /* key is model ID */

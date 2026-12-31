@@ -56,12 +56,14 @@
                         "PORT",
                         "MODEL_ID",
                         "PASSWORD",
-                        "PASSWORD_FILE"
+                        "PASSWORD_FILE",
+                        "OLD_CAPACITY",
+                        "NEW_CAPACITY"
                     ]
                 }
             },
             "default": {},
-            "description": "A dictionary of string substitutions. Global macros can be used in any configuration value; model macros are scoped to their model. Macro names must be <64 chars, match ^[a-zA-Z0-9_-]+$, and not be PID, PORT, MODEL_ID, PASSWORD, or PASSWORD_FILE. Values can be string, number, or boolean. Macros can reference other macros defined before them."
+            "description": "A dictionary of string substitutions. Global macros can be used in any configuration value; model macros are scoped to their model. Macro names must be <64 chars, match ^[a-zA-Z0-9_-]+$, and not be PID, PORT, MODEL_ID, PASSWORD, PASSWORD_FILE, OLD_CAPACITY, or NEW_CAPACITY. Values can be string, number, or boolean. Macros can reference other macros defined before them."
         },
         "timeouts": {
             "type": "object",
@@ -191,6 +193,13 @@
             "minimum": 0,
             "default": 0,
             "description": "Default TTL for all models in seconds, 0 means no TTL and models will never be automatically unloaded"
+        },
+        "contentionTTL": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9223372036854775807,
+            "default": 0,
+            "description": "Default seconds a lower evict_cost model may stay resident while a higher evict_cost model is in contention for its capacity. When the timer expires the lower-cost model unloads itself, and the remaining models rebalance immediately into the freed capacity. 0 (default) disables contention unloading. Can be overridden per model."
         },
         "unloadTimeout": {
             "type": "integer",
@@ -940,22 +949,91 @@
                     },
                     "capacities": {
                         "type": "object",
-                        "description": "Resource requirements for the capacity router, in each pool's units. Keys must name declared pools. Omitted pools consume zero; an omitted or empty dictionary declares no usage.",
+                        "description": "Resource requirements for the capacity router, in each pool's units. Keys must name declared pools. A value is a fixed nonnegative integer or a {min, max} range: min is the guaranteed baseline and max is the ceiling. A loaded model starts at its maximum available allocation; allocations only change when a model loads or capacity is released by an unload or stop. A ranged capacity requires a matching resize command. Omitted pools consume zero; an omitted or empty dictionary declares no usage.",
                         "default": {},
                         "propertyNames": {"pattern": "\\S"},
                         "additionalProperties": {
-                            "type": "integer",
-                            "minimum": 0,
-                            "maximum": 9223372036854775807
+                            "oneOf": [
+                                {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 9223372036854775807
+                                },
+                                {
+                                    "type": "object",
+                                    "required": ["min", "max"],
+                                    "properties": {
+                                        "min": {
+                                            "type": "integer",
+                                            "minimum": 0,
+                                            "maximum": 9223372036854775807
+                                        },
+                                        "max": {
+                                            "type": "integer",
+                                            "minimum": 0,
+                                            "maximum": 9223372036854775807
+                                        }
+                                    },
+                                    "additionalProperties": false
+                                }
+                            ]
                         },
-                        "examples": [{"gpu0": 12, "ram": 128}]
+                        "examples": [{"gpu0": 12, "ram": {"min": 64, "max": 128}}]
+                    },
+                    "resize": {
+                        "type": "object",
+                        "description": "Commands that change a model's capacity in a pool at runtime. Keys must name pools declared in capacities as a {min, max} range with min < max. Each value sets either resizeCmd (used for both directions) or both growCmd and shrinkCmd. Commands run when an existing resident's allocation changes after a load or unload; a new model starts at its allocation without a resize command. ${OLD_CAPACITY} and ${NEW_CAPACITY} are replaced by the current and target integer values.",
+                        "default": {},
+                        "propertyNames": {"pattern": "\\S"},
+                        "additionalProperties": {
+                            "type": "object",
+                            "properties": {
+                                "resizeCmd": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "description": "Command run for both growth and shrink."
+                                },
+                                "growCmd": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "description": "Command run when capacity increases."
+                                },
+                                "shrinkCmd": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "description": "Command run when capacity decreases."
+                                }
+                            },
+                            "additionalProperties": false,
+                            "oneOf": [
+                                {
+                                    "required": ["resizeCmd"],
+                                    "not": {
+                                        "anyOf": [
+                                            {"required": ["growCmd"]},
+                                            {"required": ["shrinkCmd"]}
+                                        ]
+                                    }
+                                },
+                                {
+                                    "required": ["growCmd", "shrinkCmd"],
+                                    "not": {"required": ["resizeCmd"]}
+                                }
+                            ]
+                        }
                     },
                     "evict_cost": {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 9223372036854775807,
                         "default": 0,
-                        "description": "Manual cost of evicting this model in the capacity router. Higher costs favor retention. Minimize summed cost, then eviction count, then sorted model IDs; a bounded search may return a feasible nonoptimal plan."
+                        "description": "Manual cost of evicting this model in the capacity router. Higher costs favor retention, give this model priority when allocating capacity on load/unload, and let it start contention timers for lower-cost residents. Ties in allocation priority break by model ID ascending. Minimize summed cost, then eviction count, then sorted model IDs; a bounded search may return a feasible nonoptimal plan."
+                    },
+                    "contentionTTL": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9223372036854775807,
+                        "description": "Seconds this model may stay resident while a higher evict_cost model is in contention for its capacity. Overrides the top-level contentionTTL; 0 disables contention unloading for this model."
                     },
                     "cmd": {
                         "type": "string",
@@ -1849,7 +1927,7 @@
                                 },
                                 "capacity": {
                                     "type": "object",
-                                    "description": "Independent resource limits in operator-chosen integer units. Model capacities use the same units as their referenced pools. No automatic measurement.",
+                                    "description": "Independent resource limits in operator-chosen integer units. Model capacities use the same units as their referenced pools. No automatic measurement. Ranged model capacities with resize commands rebalance on load and unload events, and contentionTTL controls unloading lower evict_cost residents that block a higher-cost model from reaching its max.",
                                     "required": ["pools"],
                                     "properties": {
                                         "pools": {

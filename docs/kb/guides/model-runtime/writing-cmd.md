@@ -58,9 +58,11 @@ cmd: |
 | `${PID}` | the upstream process id | `cmdStop` only |
 | `${PASSWORD}` | a fresh random 32-character alphanumeric secret for each model start | `cmd`, `cmdStop`, `env`, `proxy`, `checkEndpoint`, `upstreamPassword` |
 | `${PASSWORD_FILE}` | path to a temporary file containing `${PASSWORD}` | `cmd`, `cmdStop`, `env` |
+| `${OLD_CAPACITY}` | the model's current capacity in the pool | `models.*.resize` commands only |
+| `${NEW_CAPACITY}` | the model's target capacity in the pool | `models.*.resize` commands only |
 
 These names are reserved — you cannot define a macro called `PORT`, `PID`,
-`MODEL_ID`, `PASSWORD` or `PASSWORD_FILE`.
+`MODEL_ID`, `PASSWORD`, `PASSWORD_FILE`, `OLD_CAPACITY` or `NEW_CAPACITY`.
 
 ## Temporary per-start upstream password
 

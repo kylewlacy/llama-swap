@@ -43,6 +43,52 @@ type Swapper interface {
 	OnSwapStart(target string, running []string, inFlight map[string]int)
 }
 
+// ResizeOp describes one capacity change for a model in a pool.
+type ResizeOp struct {
+	Model string
+	Pool  string
+	From  int64
+	To    int64
+}
+
+// ResizePlan lists capacity changes around serving a request. Before applies
+// to other residents (shrinks) and must finish before a starting target loads;
+// After applies to the target once it is ready.
+type ResizePlan struct {
+	Before []ResizeOp
+	After  []ResizeOp
+}
+
+// Empty reports whether the plan has any operations.
+func (p ResizePlan) Empty() bool {
+	return len(p.Before) == 0 && len(p.After) == 0
+}
+
+// ResizePlanner is an optional interface implemented by Swapper values that
+// dynamically resize model capacities. PlanFor runs on the scheduler goroutine;
+// ResizeDone may run from a resize goroutine and must be safe for concurrent
+// use.
+type ResizePlanner interface {
+	// PlanFor computes capacity changes for a request to target. starting is
+	// true when target is not ready and a swap will start it; evict lists
+	// models that swap stops.
+	PlanFor(target string, running []string, inFlight map[string]int, evict []string, starting bool) ResizePlan
+	// Rebalance recomputes allocations after capacity is released. evict lists
+	// models that must be treated as already gone.
+	Rebalance(running, evict []string) ResizePlan
+	// ResizeDone reports the result of executing one ResizeOp.
+	ResizeDone(op ResizeOp, err error)
+}
+
+// Lifecycle is an optional interface for planners that track resident capacity
+// across swaps and unloads. Its methods run on the scheduler goroutine.
+type Lifecycle interface {
+	// OnSwapDone reports whether a swap to target succeeded.
+	OnSwapDone(target string, err error)
+	// OnUnload drops state for models that were unloaded.
+	OnUnload(targets []string)
+}
+
 // Scheduler decides what happens to each event the router's run loop receives.
 // All methods run on that single run-loop goroutine, so implementations need no
 // internal locking for their own state.
@@ -62,6 +108,9 @@ type Scheduler interface {
 	// processes via Effects, and drains the queue. It must block until the
 	// targeted processes have stopped.
 	OnUnload(targets []string, timeout time.Duration)
+	// OnProcessStopped handles a process leaving the resident set on its own,
+	// such as a TTL unload or crash.
+	OnProcessStopped(modelID string)
 	// OnShutdown grants err to every waiter the scheduler still holds (active
 	// swap waiters and queued requests). Process teardown is the baseRouter's
 	// responsibility.
@@ -99,7 +148,10 @@ type Effects interface {
 	// StartSwap launches the swap goroutine for modelID, stopping evict first.
 	// Its result identifies this generation. The returned function cancels the
 	// swap and blocks until it exits, without needing OnSwapDone to run.
-	StartSwap(modelID string, generation uint64, evict []string) func()
+	StartSwap(modelID string, generation uint64, evict []string, plan ResizePlan) func()
+	// StartResize applies plan asynchronously. It is used when an already-ready
+	// target adjusts capacities without starting a swap.
+	StartResize(plan ResizePlan)
 	// GrantError responds to a caller with an error.
 	GrantError(req HandlerReq, err error)
 	// GrantServe hands a caller the wrapped handler for modelID and reports
