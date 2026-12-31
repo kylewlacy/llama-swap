@@ -4,7 +4,7 @@ summary: Choosing between group, matrix and capacity routers, and how each decid
 category: guides
 tags: [routing, groups, matrix, capacity, concurrency, swap, vram, memory, resize, contention]
 config_keys: [routing, routing.router.use, routing.router.settings.groups, routing.router.settings.matrix, routing.router.settings.capacity.pools, models.*.capacities, models.*.resize, models.*.evict_cost, models.*.contentionTTL, contentionTTL, routing.scheduler.settings.fifo.priority]
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 
 # Running several models at once: groups, matrix and capacity
@@ -241,13 +241,20 @@ top-level `groups`/`matrix` into `routing` before using the new routing block.
 
 ### Resizable capacities
 
-A capacity value can be a scalar (fixed) or a `{min, max}` range. A loaded
-model starts at `min`, which is also the capacity the eviction planner uses to
-decide whether models can coexist. When a request arrives for the model, it
-tries to grow to `max` using free pool capacity and shrinking residents with a
-lower `evict_cost` down to their `min`. Equal or higher `evict_cost` residents
-are not shrunk to grow another model, though a starting model's `min` may
-require shrinking any resident (down to its `min`).
+A capacity value can be a scalar (fixed) or a `{min, max}` range. `min` is the
+guaranteed baseline the eviction planner uses to decide whether models can
+coexist; `max` is the ceiling. A loaded model starts at its maximum available
+allocation: residents are first guaranteed `min`, then remaining pool capacity
+fills models in descending `evict_cost` order (ties by model ID) up to `max`.
+The allocation changes only when capacity availability changes:
+
+- A new model is about to load: existing models shrink before it starts, and
+  the new model starts at its maximum available allocation.
+- A model unloads or stops (manual unload, TTL, contention, or swap): remaining
+  models grow immediately into the released capacity.
+
+Normal requests do not resize a model just because it is busy; they only
+refresh contention timers and retry any allocation change that failed earlier.
 
 Each ranged pool needs a matching `resize` command. `resizeCmd` handles both
 directions; `growCmd` and `shrinkCmd` are paired. `${OLD_CAPACITY}` and
@@ -280,23 +287,24 @@ models:
     contentionTTL: 60
 ```
 
-When `main` is requested with `embed` resident, `main` grows to the largest
-value that fits alongside `embed`'s 5000. If `embed` has `min > 0` and could
-be unloaded to let `main` grow closer to `max`, a contention timer starts for
-`embed`. `contentionTTL: 0` (the default) never unloads a model just for
-contention. A positive value unloads the lower-cost model when the timer
-expires; its in-flight requests are interrupted, and the higher-cost model
-acquires the freed capacity on its next request. A model's own
-`contentionTTL: 0` disables it even when the global value is set. Timers are
-cleared when contention no longer exists or the model unloads.
+`main` starts at 92000 when alone and shrinks before `embed` loads, leaving
+91000 so both fit. If `embed` has `min > 0` and could be unloaded to let `main`
+grow closer to `max`, a request for the higher-cost `main` starts a contention
+timer for `embed`. `contentionTTL: 0` (the default) never unloads a model just
+for contention. A positive value unloads the lower-cost model when the timer
+expires; its in-flight requests are interrupted, and the freed capacity grows
+`main` immediately. A model's own `contentionTTL: 0` disables it even when the
+global value is set. Timers are cleared when contention no longer exists or
+the model unloads.
 
-Resize commands run before a starting target loads (shrinks) and after it is
-ready (growth); for an already-ready target they run in order asynchronously.
-A failed resize command is logged and leaves the tracked capacity unchanged so
-later requests can retry; growth is skipped for that request. Keep commands
-short and idempotent: llama-swap does not measure actual memory use. A model
-whose runtime cannot change capacity should use a scalar capacity, and a
-failed shrink can leave less headroom than declared.
+Resize commands run for existing residents when their allocation changes:
+shrinks before a new model loads, growths after capacity is released. A new
+model starts at its allocation without a load-time resize command. A failed
+resize command is logged and leaves the tracked capacity unchanged so a later
+request retries it. Keep commands short and idempotent: llama-swap does not
+measure actual memory use. A model whose runtime cannot change capacity should
+use a scalar capacity, and a failed shrink can leave less headroom than
+declared.
 
 Pending starts count against the budget. If idle models cannot free enough
 capacity across all pools, the request waits and the planner retries when a

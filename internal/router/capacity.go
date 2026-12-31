@@ -413,9 +413,11 @@ func (s *capacitySwapper) syncLocked(target string, running, evict []string) {
 	for _, id := range evict {
 		delete(residents, id)
 	}
-	// A starting target is not in the process snapshot yet, and a ready target
-	// must be tracked even if a caller passes a stale snapshot.
-	residents[target] = true
+	if target != "" {
+		// A starting target is not in the process snapshot yet, and a ready
+		// target must be tracked even if a caller passes a stale snapshot.
+		residents[target] = true
+	}
 
 	for id := range s.current {
 		if !residents[id] {
@@ -449,109 +451,181 @@ func (s *capacitySwapper) syncLocked(target string, running, evict []string) {
 	}
 }
 
-func (s *capacitySwapper) shrinkOrderLocked(exclude string) []string {
-	ids := make([]string, 0, len(s.current))
-	for id := range s.current {
-		if id != exclude {
-			ids = append(ids, id)
-		}
+// priorityOrderLocked returns resident IDs in allocation priority order:
+// higher evict_cost wins, then model ID ascending for deterministic ties.
+func (s *capacitySwapper) priorityOrderLocked(residents map[string]bool) []string {
+	ids := make([]string, 0, len(residents))
+	for id := range residents {
+		ids = append(ids, id)
 	}
 	sort.Slice(ids, func(i, j int) bool {
 		ci, cj := s.models[ids[i]].EvictCost, s.models[ids[j]].EvictCost
 		if ci != cj {
-			return ci < cj
+			return ci > cj
 		}
 		return ids[i] < ids[j]
 	})
 	return ids
 }
 
-// PlanFor computes capacity changes for a request to target. Before holds
-// shrinks of other residents (applied before a starting target is loaded);
-// After holds the target's growth (applied once it is ready). It also starts,
-// keeps, or clears contention timers for lower evict_cost residents.
+// allocationLocked computes each resident's desired capacity in every pool.
+// Every resident is guaranteed min; priority order then fills each model up to
+// max until the pool is exhausted.
+func (s *capacitySwapper) allocationLocked(residents map[string]bool, pools []string) map[string]map[string]int64 {
+	desired := make(map[string]map[string]int64, len(residents))
+	for id := range residents {
+		desired[id] = make(map[string]int64, len(pools))
+	}
+	order := s.priorityOrderLocked(residents)
+	for _, pool := range pools {
+		remaining := s.capacity.Pools[pool]
+		fixed := make(map[string]bool, len(residents))
+		for id := range residents {
+			if pending, ok := s.pending[id]; ok {
+				if value, ok := pending[pool]; ok {
+					// An in-flight resize fixes this model's allocation until it
+					// completes; allocate other models around it.
+					desired[id][pool] = value
+					remaining -= value
+					fixed[id] = true
+					continue
+				}
+			}
+			minimum := s.capacityMin(id, pool)
+			desired[id][pool] = minimum
+			remaining -= minimum
+		}
+		if remaining < 0 {
+			remaining = 0
+		}
+		for _, id := range order {
+			if remaining <= 0 {
+				break
+			}
+			if fixed[id] {
+				continue
+			}
+			room := s.capacityMax(id, pool) - desired[id][pool]
+			if room <= 0 {
+				continue
+			}
+			add := min(room, remaining)
+			desired[id][pool] += add
+			remaining -= add
+		}
+	}
+	return desired
+}
+
+// planAdjustmentsLocked compares current capacities with desired allocations.
+// Existing residents get resize ops; newTarget starts directly at its
+// allocation without a resize command.
+func (s *capacitySwapper) planAdjustmentsLocked(desired map[string]map[string]int64, newTarget string, pools []string) scheduler.ResizePlan {
+	plan := scheduler.ResizePlan{}
+	ids := slices.Sorted(maps.Keys(desired))
+	for _, id := range ids {
+		for _, pool := range pools {
+			want := desired[id][pool]
+			if id == newTarget {
+				s.setCurrentLocked(id, pool, want)
+				continue
+			}
+			if s.hasPendingLocked(id, pool) {
+				continue
+			}
+			have := s.effectiveLocked(id, pool)
+			if have == want {
+				continue
+			}
+			op, ok := s.reserveLocked(id, pool, want)
+			if !ok {
+				continue
+			}
+			if want < have {
+				plan.Before = append(plan.Before, op)
+			} else {
+				plan.After = append(plan.After, op)
+			}
+		}
+	}
+	return plan
+}
+
+func (s *capacitySwapper) setCurrentLocked(modelID, pool string, value int64) {
+	if s.current[modelID] == nil {
+		s.current[modelID] = make(map[string]int64, len(s.capacity.Pools))
+	}
+	s.current[modelID][pool] = value
+}
+
+func (s *capacitySwapper) residentSetLocked() map[string]bool {
+	residents := make(map[string]bool, len(s.current))
+	for id := range s.current {
+		residents[id] = true
+	}
+	return residents
+}
+
+// pruneContentionLocked removes timers whose higher-cost model no longer
+// contends, such as after a capacity change gives that model its max.
+func (s *capacitySwapper) pruneContentionLocked(pools []string) {
+	for lower, c := range s.contention {
+		for higher := range c.higher {
+			if _, ok := s.current[higher]; !ok {
+				delete(c.higher, higher)
+				continue
+			}
+			contends := false
+			for _, pool := range pools {
+				if s.effectiveLocked(higher, pool) < s.capacityMax(higher, pool) &&
+					s.effectiveLocked(lower, pool) > 0 {
+					contends = true
+					break
+				}
+			}
+			if !contends {
+				delete(c.higher, higher)
+			}
+		}
+		if len(c.higher) == 0 {
+			s.cancelContentionLocked(lower)
+		}
+	}
+}
+
+// PlanFor computes capacity changes for a request to target. A starting
+// target starts at its maximum available allocation; existing residents are
+// resized before it loads. Normal requests only refresh contention timers and
+// retry any allocation that was not applied yet.
 func (s *capacitySwapper) PlanFor(target string, running []string, _ map[string]int, evict []string, starting bool) scheduler.ResizePlan {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	s.ensureStateLocked()
 	s.syncLocked(target, running, evict)
 	pools := slices.Sorted(maps.Keys(s.capacity.Pools))
-	plan := scheduler.ResizePlan{}
-
+	newTarget := ""
 	if starting {
-		// Make room for the starting target at its guaranteed minimum by
-		// shrinking other residents, cheapest evict_cost first.
-		for _, pool := range pools {
-			excess := s.sumEffectiveLocked(pool) - s.capacity.Pools[pool]
-			if excess <= 0 {
-				continue
-			}
-			for _, id := range s.shrinkOrderLocked(target) {
-				if excess <= 0 {
-					break
-				}
-				effective := s.effectiveLocked(id, pool)
-				minimum := s.capacityMin(id, pool)
-				if effective <= minimum || s.hasPendingLocked(id, pool) {
-					continue
-				}
-				reduce := min(effective-minimum, excess)
-				op, ok := s.reserveLocked(id, pool, effective-reduce)
-				if ok {
-					plan.Before = append(plan.Before, op)
-					excess -= reduce
-				}
-			}
-		}
+		newTarget = target
+		delete(s.pending, target)
 	}
-
-	targetCost := s.models[target].EvictCost
-	for _, pool := range pools {
-		current := s.effectiveLocked(target, pool)
-		maximum := s.capacityMax(target, pool)
-		if current >= maximum || s.hasPendingLocked(target, pool) {
-			continue
-		}
-		need := maximum - current
-		grow := int64(0)
-		free := s.capacity.Pools[pool] - s.sumEffectiveLocked(pool)
-		if free > 0 {
-			take := min(need, free)
-			grow += take
-			need -= take
-		}
-		for _, id := range s.shrinkOrderLocked(target) {
-			if need <= 0 {
-				break
-			}
-			if s.models[id].EvictCost >= targetCost {
-				break
-			}
-			if s.hasPendingLocked(id, pool) {
-				continue
-			}
-			effective := s.effectiveLocked(id, pool)
-			minimum := s.capacityMin(id, pool)
-			if effective <= minimum {
-				continue
-			}
-			reduce := min(effective-minimum, need)
-			op, ok := s.reserveLocked(id, pool, effective-reduce)
-			if ok {
-				plan.Before = append(plan.Before, op)
-				grow += reduce
-				need -= reduce
-			}
-		}
-		if grow > 0 {
-			op, ok := s.reserveLocked(target, pool, current+grow)
-			if ok {
-				plan.After = append(plan.After, op)
-			}
-		}
-	}
-
+	desired := s.allocationLocked(s.residentSetLocked(), pools)
+	plan := s.planAdjustmentsLocked(desired, newTarget, pools)
+	s.pruneContentionLocked(pools)
 	s.updateContentionLocked(target, pools)
+	return plan
+}
+
+// Rebalance recomputes allocations for the current resident set after
+// capacity is released, growing remaining models up to their new allocation.
+func (s *capacitySwapper) Rebalance(running, evict []string) scheduler.ResizePlan {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	s.ensureStateLocked()
+	s.syncLocked("", running, evict)
+	pools := slices.Sorted(maps.Keys(s.capacity.Pools))
+	desired := s.allocationLocked(s.residentSetLocked(), pools)
+	plan := s.planAdjustmentsLocked(desired, "", pools)
+	s.pruneContentionLocked(pools)
 	return plan
 }
 

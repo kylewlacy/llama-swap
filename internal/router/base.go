@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/mostlygeek/llama-swap/internal/config"
+	"github.com/mostlygeek/llama-swap/internal/event"
 	"github.com/mostlygeek/llama-swap/internal/hint"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
 	"github.com/mostlygeek/llama-swap/internal/process"
@@ -62,6 +63,10 @@ type baseRouter struct {
 	evictionsCh chan evictionsReq
 	swapDoneCh  chan scheduler.SwapDone
 	serveDoneCh chan scheduler.ServeDoneEvent
+	// processStoppedCh carries self-stopped models (TTL, crash) to the run loop
+	// so resizing planners can rebalance freed capacity.
+	processStoppedCh  chan string
+	processStopCancel context.CancelFunc
 
 	runDone chan struct{}
 
@@ -114,6 +119,24 @@ func newBaseRouter(
 		return nil, err
 	}
 	b.schedule = sched
+	if _, ok := planner.(scheduler.ResizePlanner); ok {
+		b.processStoppedCh = make(chan string, 64)
+		b.processStopCancel = event.On(func(ev swaputil.ProcessStateChangeEvent) {
+			if ev.NewState != string(process.StateStopped) {
+				return
+			}
+			if _, ok := b.processes[ev.ProcessName]; !ok {
+				return
+			}
+			if b.shuttingDown.Load() {
+				return
+			}
+			select {
+			case b.processStoppedCh <- ev.ProcessName:
+			case <-b.shutdownCtx.Done():
+			}
+		})
+	}
 	return b, nil
 }
 
@@ -154,6 +177,10 @@ func (b *baseRouter) run() {
 
 		case ev := <-b.serveDoneCh:
 			b.schedule.OnServeDone(ev)
+
+		case id := <-b.processStoppedCh:
+			b.schedule.OnProcessStopped(id)
+			b.notifyProcessed()
 		}
 	}
 }
@@ -374,6 +401,11 @@ func (b *baseRouter) reportSwapDone(ctx context.Context, modelID string, generat
 
 func (b *baseRouter) handleShutdown(req shutdownReq) {
 	shutdownErr := fmt.Errorf("%s is shutting down", b.name)
+
+	if b.processStopCancel != nil {
+		b.processStopCancel()
+		b.processStopCancel = nil
+	}
 
 	// Cancel shutdownCtx first so any waiter that is currently parked on
 	// its respond channel can exit via its own shutdownCtx.Done() branch.

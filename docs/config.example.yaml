@@ -212,7 +212,7 @@ globalTTL: 0
 # while a higher evict_cost model is in contention for its capacity
 # - optional, default: 0 (disabled: never unload just for contention)
 # - when the timer expires the lower-cost model unloads itself so the
-#   higher-cost model can grow toward its capacities.*.max on its next request
+#   higher-cost model grows into the released capacity immediately
 # - can be overridden per model with models.*.contentionTTL
 contentionTTL: 0
 
@@ -548,8 +548,11 @@ models:
     # - keys name routing.router.settings.capacity.pools; omitted pools use zero
     # - values: nonnegative integers in the corresponding pool's unit, or
     #   {min: N, max: M} for a capacity that can be resized at runtime
-    # - min is the guaranteed capacity while loaded and max is the ceiling
-    #   the model may grow to; min <= max <= the pool total
+    # - min is the guaranteed capacity while loaded and max is the ceiling;
+    #   min <= max <= the pool total
+    # - a loaded model starts at its maximum available allocation; existing
+    #   models shrink before a new model loads, and remaining models grow
+    #   immediately when capacity is released by an unload or stop
     # - a {min, max} range with min < max requires a matching models.*.resize
     #   command
     # capacities:
@@ -561,7 +564,9 @@ models:
     # - keys must name pools declared as a {min, max} range in capacities
     # - each value sets either resizeCmd, or both growCmd and shrinkCmd
     # - ${OLD_CAPACITY} and ${NEW_CAPACITY} expand to the integer values
-    # - commands run when the capacity router grows or shrinks the model;
+    # - commands run when the capacity router grows or shrinks a resident
+    #   model after a load/unload capacity change (a new model starts at its
+    #   allocation without a resize command);
     #   macros such as ${PORT} and ${MODEL_ID} are expanded at config load
     # resize:
     #   gpu0:
@@ -941,9 +946,10 @@ routing:
       # - a bounded search may return a feasible nonoptimal plan
       # - only resident models are searched; only the requested model is started
       # - capacities may be ranged {min, max} with models.*.resize commands.
-      #   A loaded model reserves min; requests grow it toward max by shrinking
-      #   lower evict_cost residents, then starting contentionTTL timers for
-      #   lower-cost residents that could be unloaded to free more capacity.
+      #   A loaded model starts at its maximum available allocation; new loads
+      #   shrink existing residents before they start, and unloads grow the
+      #   remaining residents immediately. Requests only drive contentionTTL
+      #   timers for lower-cost residents that block a higher-cost model's max.
       # capacity:
       #   pools:
       #     ram: 128000

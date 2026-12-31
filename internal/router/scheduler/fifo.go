@@ -213,6 +213,9 @@ func (s *FIFO) OnSwapDone(ev SwapDone) {
 	if lifecycle, ok := s.planner.(Lifecycle); ok {
 		lifecycle.OnSwapDone(ev.ModelID, ev.Err)
 	}
+	if ev.Err != nil {
+		s.rebalance()
+	}
 
 	s.drainQueue()
 }
@@ -280,6 +283,21 @@ func (s *FIFO) OnUnload(targets []string, timeout time.Duration) {
 	// Removing entries from active above may have unblocked queued requests
 	// that previously collided with the now-cancelled swaps.
 	s.drainQueue()
+	s.rebalance()
+}
+
+// OnProcessStopped drops planner state for a model that stopped on its own and
+// reallocates released capacity to the remaining residents.
+func (s *FIFO) OnProcessStopped(modelID string) {
+	// Ignore stale events: the model may already have started again before
+	// the stop notification reached the run loop.
+	if state, ok := s.effects.ModelState(modelID); ok && state != process.StateStopped {
+		return
+	}
+	if lifecycle, ok := s.planner.(Lifecycle); ok {
+		lifecycle.OnUnload([]string{modelID})
+	}
+	s.rebalance()
 }
 
 // Evictions plans each target with the same inputs as OnRequest.
@@ -437,6 +455,17 @@ func (s *FIFO) applyResizePlan(target string, running, evict []string, starting 
 	plan := s.planResize(target, running, evict, starting)
 	if !plan.Empty() {
 		s.effects.StartResize(plan)
+	}
+}
+
+// rebalance asks resizing planners to reallocate capacity to the current
+// resident set and starts any resulting resize operations.
+func (s *FIFO) rebalance() {
+	if resizer, ok := s.planner.(ResizePlanner); ok {
+		plan := resizer.Rebalance(s.runningSet(""), nil)
+		if !plan.Empty() {
+			s.effects.StartResize(plan)
+		}
 	}
 }
 

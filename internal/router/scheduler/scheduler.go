@@ -73,6 +73,9 @@ type ResizePlanner interface {
 	// true when target is not ready and a swap will start it; evict lists
 	// models that swap stops.
 	PlanFor(target string, running []string, inFlight map[string]int, evict []string, starting bool) ResizePlan
+	// Rebalance recomputes allocations after capacity is released. evict lists
+	// models that must be treated as already gone.
+	Rebalance(running, evict []string) ResizePlan
 	// ResizeDone reports the result of executing one ResizeOp.
 	ResizeDone(op ResizeOp, err error)
 }
@@ -105,6 +108,9 @@ type Scheduler interface {
 	// processes via Effects, and drains the queue. It must block until the
 	// targeted processes have stopped.
 	OnUnload(targets []string, timeout time.Duration)
+	// OnProcessStopped handles a process leaving the resident set on its own,
+	// such as a TTL unload or crash.
+	OnProcessStopped(modelID string)
 	// OnShutdown grants err to every waiter the scheduler still holds (active
 	// swap waiters and queued requests). Process teardown is the baseRouter's
 	// responsibility.

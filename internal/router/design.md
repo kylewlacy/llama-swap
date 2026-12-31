@@ -209,8 +209,9 @@ models.
 
 Planners that resize model capacities (the capacity router) also implement the
 optional `ResizePlanner` and `Lifecycle` interfaces in the same package.
-`PlanFor` returns the shrink and grow operations around a request, and
-`ResizeDone` reports their results from the resize command goroutine.
+`PlanFor` allocates capacity when a model loads and refreshes contention
+timers, `Rebalance` grows remaining models when capacity is released, and
+`ResizeDone` reports command results from the resize goroutine.
 
 The reason it must not log is that it is a _speculative_ query — "what would we
 evict if we started this swap right now?" — called far more often than swaps
