@@ -54,7 +54,7 @@ models:
 ## The rules that bite
 
 - **Names**: under 64 characters, matching `^[a-zA-Z0-9_-]+$`. Not `PID`,
-  `PORT` or `MODEL_ID` — those are reserved.
+  `PORT`, `MODEL_ID`, `PASSWORD` or `PASSWORD_FILE` — those are reserved.
 - **Values** may be strings, numbers or booleans.
 - **Macros may reference other macros, but only ones defined before them.** A
   macro referring to a later definition does not resolve. This is the most

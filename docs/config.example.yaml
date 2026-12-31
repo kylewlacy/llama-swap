@@ -241,7 +241,7 @@ maxRequestBodyMB: 250
 # - useful for reducing common configuration settings
 # - macro names are strings and must be less than 64 characters
 # - macro names must match the regex ^[a-zA-Z0-9_-]+$
-# - macro names must not be a reserved name: PID, PORT, or MODEL_ID
+# - macro names must not be a reserved name: PID, PORT, MODEL_ID, PASSWORD, or PASSWORD_FILE
 # - macro values can be numbers, bools, or strings
 # - macros can contain other macros, but they must be defined before they are used
 # - environment variables can be referenced with ${env.VAR_NAME} syntax
@@ -249,6 +249,11 @@ maxRequestBodyMB: 250
 #   - if the env var is not set, config loading will fail with an error
 # - ${PORT} is assigned while loading each model that uses it in cmd
 # - ${PID} is substituted when a model's cmdStop runs
+# - ${PASSWORD} is a fresh random 32-character alphanumeric secret for each
+#   model start; ${PASSWORD_FILE} is the path to a temporary file holding it
+#   (created only when referenced and removed when the model stops). They can
+#   be used in cmd, cmdStop and env; ${PASSWORD} also works in proxy,
+#   checkEndpoint and upstreamPassword.
 macros:
   # Example of a multi-line macro
   "latest-llama": >
@@ -562,6 +567,7 @@ models:
     # - optional, default: empty array
     # - each value is a single string
     # - in the format: ENV_NAME=value
+    # - ${PASSWORD} and ${PASSWORD_FILE} are resolved for each start
     env:
       - "CUDA_VISIBLE_DEVICES=0,1,2"
 
@@ -743,6 +749,18 @@ models:
     # - when true, the Authorization and x-api-key headers are removed so the
     #   key a client uses for llama-swap never reaches this model's upstream
     disablePassthroughAuth: false
+
+    # upstreamPassword: authenticate llama-swap to this model's upstream
+    # - optional, default: ""
+    # - sent as Authorization: Bearer <value> and x-api-key: <value> on proxy
+    #   requests, health checks and capability probes; it replaces any client
+    #   credentials on those requests
+    # - use ${PASSWORD} for the per-start random secret, and pass the same
+    #   secret to the upstream in cmd/env (for example --api-key ${PASSWORD})
+    #   or as a file (--api-key-file ${PASSWORD_FILE}, which also works for
+    #   upstreams that do not read environment variables)
+    # - kept out of redacted config output
+    # upstreamPassword: "${PASSWORD}"
 
     # capabilities: defines what the model accepts for input, output and other metadata
     # - optional; omitted or all-zero means no capabilities

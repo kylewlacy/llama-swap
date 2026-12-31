@@ -2,6 +2,7 @@ package process
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"net"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -104,7 +106,123 @@ type startResult struct {
 	cmdDone   chan struct{}
 	cancel    context.CancelFunc
 	handlerFn http.HandlerFunc
+	runtime   *startRuntime
 	err       error
+}
+
+// startRuntime carries the per-start resolved command stop line, generated
+// secret and the password file that must outlive the process until it stops.
+type startRuntime struct {
+	cmdStop      string
+	password     string
+	passwordFile string
+}
+
+func (r *startRuntime) cleanup() {
+	if r != nil && r.passwordFile != "" {
+		_ = os.Remove(r.passwordFile)
+	}
+}
+
+const (
+	passwordLength  = 32
+	passwordCharset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+)
+
+// generatePassword returns a fresh passwordLength-character alphanumeric
+// secret. Bytes that would bias the modulo are rejected.
+func generatePassword() (string, error) {
+	out := make([]byte, 0, passwordLength)
+	var buf [passwordLength * 2]byte
+	limit := byte(256 - (256 % len(passwordCharset)))
+	for len(out) < passwordLength {
+		if _, err := rand.Read(buf[:]); err != nil {
+			return "", err
+		}
+		for _, b := range buf {
+			if b >= limit {
+				continue
+			}
+			out = append(out, passwordCharset[int(b)%len(passwordCharset)])
+			if len(out) == passwordLength {
+				break
+			}
+		}
+	}
+	return string(out), nil
+}
+
+func writePasswordFile(password string) (string, error) {
+	f, err := os.CreateTemp("", "llama-swap-password-*")
+	if err != nil {
+		return "", err
+	}
+	path := f.Name()
+	if _, err := f.WriteString(password + "\n"); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", err
+	}
+	return path, nil
+}
+
+// runtimeModelConfig resolves the per-start macros in the fields that are
+// evaluated when a process starts. The ProcessCommand's stored config keeps
+// the unresolved templates so logs and config inspection never hold secrets.
+func runtimeModelConfig(cfg config.ModelConfig, values config.RuntimeMacroValues) config.ModelConfig {
+	cfg.Cmd = values.Expand(cfg.Cmd)
+	cfg.CmdStop = values.Expand(cfg.CmdStop)
+	cfg.Proxy = values.Expand(cfg.Proxy)
+	cfg.CheckEndpoint = values.Expand(cfg.CheckEndpoint)
+	cfg.UpstreamPassword = values.Expand(cfg.UpstreamPassword)
+	if len(cfg.Env) > 0 {
+		env := make([]string, len(cfg.Env))
+		for i, entry := range cfg.Env {
+			env[i] = values.Expand(entry)
+		}
+		cfg.Env = env
+	}
+	return cfg
+}
+
+// usesPasswordFile reports whether any per-start field references the
+// generated password file.
+func usesPasswordFile(cfg config.ModelConfig) bool {
+	slug := "${" + config.RuntimeMacroPasswordFile + "}"
+	fields := []string{cfg.Cmd, cfg.CmdStop, cfg.Proxy, cfg.CheckEndpoint}
+	fields = append(fields, cfg.Env...)
+	for _, field := range fields {
+		if strings.Contains(field, slug) {
+			return true
+		}
+	}
+	return false
+}
+
+// applyUpstreamAuth sets or strips the headers that authenticate llama-swap to
+// the upstream. A configured upstream password always replaces client
+// credentials.
+func applyUpstreamAuth(h http.Header, disablePassthroughAuth bool, upstreamPassword string) {
+	if disablePassthroughAuth || upstreamPassword != "" {
+		swaputil.StripAuthHeaders(h)
+	}
+	if upstreamPassword != "" {
+		h.Set("Authorization", "Bearer "+upstreamPassword)
+		h.Set("X-Api-Key", upstreamPassword)
+	}
+}
+
+func redactSecrets(s string, secrets ...string) string {
+	for _, secret := range secrets {
+		if secret != "" {
+			s = strings.ReplaceAll(s, secret, config.RedactedPlaceholder)
+		}
+	}
+	return s
 }
 
 type ProcessCommand struct {
@@ -212,6 +330,7 @@ func (p *ProcessCommand) run() {
 		cmd          *exec.Cmd
 		cmdDone      <-chan struct{}
 		cmdCancel    context.CancelFunc
+		activeRT     *startRuntime
 		readyWaiters []waitReadyReq
 		// runResp parks the in-flight Run caller's response channel. The
 		// interface contract is that Run blocks until the process is
@@ -255,7 +374,9 @@ func (p *ProcessCommand) run() {
 			setState(StateShutdown)
 			if cmd != nil {
 				p.handler.Store(nil)
-				p.killProcess(cmd, cmdCancel, cmdDone, parentCancelGraceTimeout)
+				p.killProcess(cmd, cmdCancel, cmdDone, parentCancelGraceTimeout, activeRT)
+				activeRT.cleanup()
+				activeRT = nil
 				cmd = nil
 				cmdDone = nil
 				cmdCancel = nil
@@ -272,6 +393,8 @@ func (p *ProcessCommand) run() {
 			if cmdCancel != nil {
 				cmdCancel()
 			}
+			activeRT.cleanup()
+			activeRT = nil
 			cmd = nil
 			cmdDone = nil
 			cmdCancel = nil
@@ -348,6 +471,7 @@ func (p *ProcessCommand) run() {
 					cmd = res.cmd
 					cmdDone = res.cmdDone
 					cmdCancel = res.cancel
+					activeRT = res.runtime
 					fn := res.handlerFn
 					p.handler.Store(&fn)
 					// A newly ready process starts a fresh idle window. Without this,
@@ -404,8 +528,9 @@ func (p *ProcessCommand) run() {
 				cancelStart()
 				res := <-resultCh
 				if res.cmd != nil {
-					p.killProcess(res.cmd, res.cancel, res.cmdDone, stop.timeout)
+					p.killProcess(res.cmd, res.cancel, res.cmdDone, stop.timeout, res.runtime)
 				}
+				res.runtime.cleanup()
 				setState(StateStopped)
 				notifyWaiters(ErrStartAborted)
 				req.respond <- ErrStartAborted
@@ -424,8 +549,9 @@ func (p *ProcessCommand) run() {
 				setState(StateShutdown)
 				res := <-resultCh
 				if res.cmd != nil {
-					p.killProcess(res.cmd, res.cancel, res.cmdDone, parentCancelGraceTimeout)
+					p.killProcess(res.cmd, res.cancel, res.cmdDone, parentCancelGraceTimeout, res.runtime)
 				}
+				res.runtime.cleanup()
 				notifyWaiters(fmt.Errorf("[%s] shutdown", p.id))
 				respondRun(fmt.Errorf("[%s] shutdown", p.id))
 				return
@@ -442,7 +568,9 @@ func (p *ProcessCommand) run() {
 			toreDown := cmd != nil
 			if cmd != nil {
 				setState(StateStopping)
-				p.killProcess(cmd, cmdCancel, cmdDone, stop.timeout)
+				p.killProcess(cmd, cmdCancel, cmdDone, stop.timeout, activeRT)
+				activeRT.cleanup()
+				activeRT = nil
 				cmd = nil
 				cmdDone = nil
 				cmdCancel = nil
@@ -472,37 +600,64 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 		return startResult{err: fmt.Errorf("upstream proxy missing")}
 	}
 
-	args, err := p.config.SanitizedCommand()
+	password, err := generatePassword()
+	if err != nil {
+		return startResult{err: fmt.Errorf("generating upstream password: %w", err)}
+	}
+	rt := &startRuntime{password: password}
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			rt.cleanup()
+		}
+	}()
+
+	values := config.RuntimeMacroValues{Password: password}
+	if usesPasswordFile(p.config) {
+		path, err := writePasswordFile(password)
+		if err != nil {
+			return startResult{err: fmt.Errorf("creating upstream password file: %w", err)}
+		}
+		values.PasswordFile = path
+		rt.passwordFile = path
+	}
+	cfg := runtimeModelConfig(p.config, values)
+	rt.cmdStop = cfg.CmdStop
+	redact := func(s string) string {
+		return redactSecrets(s, password, cfg.UpstreamPassword)
+	}
+
+	args, err := cfg.SanitizedCommand()
 	if err != nil {
 		return startResult{err: fmt.Errorf("unable to get sanitized command: %w", err)}
 	}
 
-	proxyURL, err := url.Parse(p.config.Proxy)
+	proxyURL, err := url.Parse(cfg.Proxy)
 	if err != nil {
-		return startResult{err: fmt.Errorf("invalid proxy URL %q: %w", p.config.Proxy, err)}
+		return startResult{err: fmt.Errorf("invalid proxy URL %q: %w", redact(cfg.Proxy), err)}
 	}
 
 	reverseProxy := httputil.NewSingleHostReverseProxy(proxyURL)
 	reverseProxy.Transport = &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
-			Timeout:   time.Duration(p.config.Timeouts.Connect) * time.Second,
-			KeepAlive: time.Duration(p.config.Timeouts.KeepAlive) * time.Second,
+			Timeout:   time.Duration(cfg.Timeouts.Connect) * time.Second,
+			KeepAlive: time.Duration(cfg.Timeouts.KeepAlive) * time.Second,
 		}).DialContext,
-		TLSHandshakeTimeout:   time.Duration(p.config.Timeouts.TLSHandshake) * time.Second,
-		ResponseHeaderTimeout: time.Duration(p.config.Timeouts.ResponseHeader) * time.Second,
-		ExpectContinueTimeout: time.Duration(p.config.Timeouts.ExpectContinue) * time.Second,
+		TLSHandshakeTimeout:   time.Duration(cfg.Timeouts.TLSHandshake) * time.Second,
+		ResponseHeaderTimeout: time.Duration(cfg.Timeouts.ResponseHeader) * time.Second,
+		ExpectContinueTimeout: time.Duration(cfg.Timeouts.ExpectContinue) * time.Second,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
 		MaxIdleConnsPerHost:   10,
-		IdleConnTimeout:       time.Duration(p.config.Timeouts.IdleConn) * time.Second,
-		DisableKeepAlives:     p.config.DisableKeepAlives,
+		IdleConnTimeout:       time.Duration(cfg.Timeouts.IdleConn) * time.Second,
+		DisableKeepAlives:     cfg.DisableKeepAlives,
 	}
-	if p.config.DisablePassthroughAuth {
+	if cfg.DisablePassthroughAuth || cfg.UpstreamPassword != "" {
 		director := reverseProxy.Director
 		reverseProxy.Director = func(r *http.Request) {
 			director(r)
-			swaputil.StripAuthHeaders(r.Header)
+			applyUpstreamAuth(r.Header, cfg.DisablePassthroughAuth, cfg.UpstreamPassword)
 		}
 	}
 	reverseProxy.ErrorHandler = newProxyErrorHandler(p.id, p.proxyLogger)
@@ -547,17 +702,17 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 	cmd := exec.CommandContext(cmdCtx, args[0], args[1:]...)
 	cmd.Stderr = p.processLogger
 	cmd.Stdout = p.processLogger
-	cmd.Env = append(cmd.Environ(), p.config.Env...)
-	cmd.Cancel = func() error { return p.sendStopSignal(cmd) }
+	cmd.Env = append(cmd.Environ(), cfg.Env...)
+	cmd.Cancel = func() error { return p.sendStopSignal(cmd, rt) }
 	cmd.WaitDelay = p.waitDelay
 	setProcAttributes(cmd)
 
-	p.proxyLogger.Debugf("<%s> Executing start command: %s, env: %s", p.id, strings.Join(args, " "), strings.Join(p.config.Env, ", "))
+	p.proxyLogger.Debugf("<%s> Executing start command: %s, env: %s", p.id, redact(strings.Join(args, " ")), redact(strings.Join(cfg.Env, ", ")))
 
 	cmdDone := make(chan struct{})
 	if err := cmd.Start(); err != nil {
 		cmdCancel()
-		return startResult{err: fmt.Errorf("failed to start command '%s': %w", strings.Join(args, " "), err)}
+		return startResult{err: fmt.Errorf("failed to start command '%s': %w", redact(strings.Join(args, " ")), err)}
 	}
 
 	go func() {
@@ -581,7 +736,7 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 	}()
 
 	abort := func(err error) startResult {
-		p.killProcess(cmd, cmdCancel, cmdDone, 5*time.Second)
+		p.killProcess(cmd, cmdCancel, cmdDone, 5*time.Second, rt)
 		return startResult{err: err}
 	}
 	prematureExit := func() startResult {
@@ -593,13 +748,14 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 		return abort(ErrStartAborted)
 	}
 
-	checkEndpoint := strings.TrimSpace(p.config.CheckEndpoint)
+	checkEndpoint := strings.TrimSpace(cfg.CheckEndpoint)
 	if checkEndpoint == "none" {
 		// Without a health check the upstream may not be listening yet, so
 		// detection runs alongside serving, with retries, for as long as the
 		// command runs.
-		go p.detectUpstream(cmdCtx, true)
-		return startResult{cmd: cmd, cmdDone: cmdDone, cancel: cmdCancel, handlerFn: handlerFn}
+		go p.detectUpstream(cmdCtx, true, cfg.Proxy, cfg.UpstreamPassword)
+		succeeded = true
+		return startResult{cmd: cmd, cmdDone: cmdDone, cancel: cmdCancel, handlerFn: handlerFn, runtime: rt}
 	}
 
 	// Wait 250ms for the command to start up before health checking
@@ -636,13 +792,13 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 		// Tagged so the proxy ErrorHandler logs a not-yet-listening upstream
 		// at debug rather than as a proxy error once per poll.
 		checkCtx := context.WithValue(startCtx, healthCheckKey{}, true)
-		req, _ := http.NewRequestWithContext(checkCtx, "GET", p.config.CheckEndpoint, nil)
+		req, _ := http.NewRequestWithContext(checkCtx, "GET", cfg.CheckEndpoint, nil)
 		rr := httptest.NewRecorder()
 		reverseProxy.ServeHTTP(rr, req)
 		resp := rr.Result()
 		resp.Body.Close()
 		if resp.StatusCode == http.StatusOK {
-			p.proxyLogger.Infof("<%s> Health check passed on %s%s", p.id, p.config.Proxy, p.config.CheckEndpoint)
+			p.proxyLogger.Infof("<%s> Health check passed on %s%s", p.id, redact(cfg.Proxy), redact(cfg.CheckEndpoint))
 			break
 		} else if startCtx.Err() != nil {
 			return abort(ErrStartAborted)
@@ -671,30 +827,38 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 	// The health check has passed, so the upstream is listening: detect it
 	// now, before the process is reported ready, so the first request
 	// already knows which server it is talking to.
-	p.detectUpstream(startCtx, false)
+	p.detectUpstream(startCtx, false, cfg.Proxy, cfg.UpstreamPassword)
 	if startCtx.Err() != nil {
 		return abort(ErrStartAborted)
 	}
 
-	return startResult{cmd: cmd, cmdDone: cmdDone, cancel: cmdCancel, handlerFn: handlerFn}
+	succeeded = true
+	return startResult{cmd: cmd, cmdDone: cmdDone, cancel: cmdCancel, handlerFn: handlerFn, runtime: rt}
 }
 
 // sendStopSignal runs the configured CmdStop (if any) or sends SIGTERM to
 // the upstream process. Wired up as cmd.Cancel so it fires whenever the
 // cmd's context is cancelled.
-func (p *ProcessCommand) sendStopSignal(cmd *exec.Cmd) error {
+func (p *ProcessCommand) sendStopSignal(cmd *exec.Cmd, rt *startRuntime) error {
 	if cmd == nil || cmd.Process == nil {
 		p.processLogger.Debugf("<%s> sendStopSignal() called with nil cmd or process, nothing to stop", p.id)
 		return nil
 	}
 	pid := cmd.Process.Pid
-	if p.config.CmdStop != "" {
-		p.processLogger.Debugf("<%s> sendStopSignal() using CmdStop %q for pid %d", p.id, p.config.CmdStop, pid)
+	cmdStop := p.config.CmdStop
+	password := ""
+	if rt != nil {
+		cmdStop = rt.cmdStop
+		password = rt.password
+	}
+	redact := func(s string) string { return redactSecrets(s, password) }
+	if cmdStop != "" {
+		p.processLogger.Debugf("<%s> sendStopSignal() using CmdStop %q for pid %d", p.id, redact(cmdStop), pid)
 		stopArgs, err := config.SanitizeCommand(
-			strings.ReplaceAll(p.config.CmdStop, "${PID}", fmt.Sprintf("%d", pid)),
+			strings.ReplaceAll(cmdStop, "${PID}", fmt.Sprintf("%d", pid)),
 		)
 		if err == nil {
-			p.processLogger.Debugf("<%s> sendStopSignal() running stop command: %s", p.id, strings.Join(stopArgs, " "))
+			p.processLogger.Debugf("<%s> sendStopSignal() running stop command: %s", p.id, redact(strings.Join(stopArgs, " ")))
 			stopCmd := exec.Command(stopArgs[0], stopArgs[1:]...)
 			stopCmd.Stderr = p.processLogger
 			stopCmd.Stdout = p.processLogger
@@ -718,7 +882,7 @@ func (p *ProcessCommand) sendStopSignal(cmd *exec.Cmd) error {
 			return runErr
 		}
 		// fall through to SIGTERM if sanitize failed
-		p.processLogger.Errorf("<%s> sendStopSignal() failed to sanitize CmdStop %q: %v, falling back to terminateProcessTree", p.id, p.config.CmdStop, err)
+		p.processLogger.Errorf("<%s> sendStopSignal() failed to sanitize CmdStop %q: %v, falling back to terminateProcessTree", p.id, redact(cmdStop), err)
 	}
 	// On Unix this SIGTERMs the whole process group so a forked grandchild
 	// (e.g. a shell wrapper that backgrounds the real binary) is taken down
@@ -747,7 +911,7 @@ func (p *ProcessCommand) sendStopSignal(cmd *exec.Cmd) error {
 //
 // A CmdStop that outlives gracefulTimeout is left running, because interrupting
 // it could leave its container running.
-func (p *ProcessCommand) killProcess(cmd *exec.Cmd, cancel context.CancelFunc, cmdDone <-chan struct{}, gracefulTimeout time.Duration) {
+func (p *ProcessCommand) killProcess(cmd *exec.Cmd, cancel context.CancelFunc, cmdDone <-chan struct{}, gracefulTimeout time.Duration, rt *startRuntime) {
 	if cancel == nil {
 		return
 	}
@@ -759,7 +923,7 @@ func (p *ProcessCommand) killProcess(cmd *exec.Cmd, cancel context.CancelFunc, c
 	go func() {
 		defer close(stopDone)
 		p.proxyLogger.Debugf("[%s] sending stop signal with timeout %v", p.id, gracefulTimeout)
-		if err := p.sendStopSignal(cmd); err != nil {
+		if err := p.sendStopSignal(cmd, rt); err != nil {
 			p.proxyLogger.Warnf("[%s] stop signal failed: %v", p.id, err)
 		}
 	}()
@@ -898,12 +1062,16 @@ const detectTimeout = 2 * time.Second
 //
 // Detection failing is normal (image, speech and transcription servers have
 // no model listing) and never stops the process from serving.
-func (p *ProcessCommand) detectUpstream(ctx context.Context, retry bool) {
-	base, err := url.Parse(p.config.Proxy)
+func (p *ProcessCommand) detectUpstream(ctx context.Context, retry bool, proxy, upstreamPassword string) {
+	base, err := url.Parse(proxy)
 	if err != nil {
 		return
 	}
 	client := capcompat.NewClient(base, p.config.Timeouts, p.proxyLogger)
+	if upstreamPassword != "" {
+		client.SetHeader("Authorization", "Bearer "+upstreamPassword)
+		client.SetHeader("X-Api-Key", upstreamPassword)
+	}
 	name := capcompat.UpstreamModelName(p.id, p.config)
 
 	var info capcompat.Info

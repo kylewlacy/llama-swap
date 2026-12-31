@@ -17,6 +17,31 @@ var (
 	envMacroRegex     = regexp.MustCompile(`\$\{env\.([a-zA-Z_][a-zA-Z0-9_]*)\}`)
 )
 
+const (
+	// RuntimeMacroPassword is replaced with a fresh random secret for each
+	// model start. It is intentionally not expanded at config load time.
+	RuntimeMacroPassword = "PASSWORD"
+	// RuntimeMacroPasswordFile is replaced with the path of a per-start file
+	// holding RuntimeMacroPassword. The file exists only for the process
+	// lifetime.
+	RuntimeMacroPasswordFile = "PASSWORD_FILE"
+)
+
+// RuntimeMacroValues holds the per-start values of the reserved runtime
+// macros. Expand is used where a process starts, after the configuration has
+// already been decoded.
+type RuntimeMacroValues struct {
+	Password     string
+	PasswordFile string
+}
+
+// Expand replaces the runtime-only macros in s with their per-start values.
+func (v RuntimeMacroValues) Expand(s string) string {
+	s = strings.ReplaceAll(s, "${"+RuntimeMacroPasswordFile+"}", v.PasswordFile)
+	s = strings.ReplaceAll(s, "${"+RuntimeMacroPassword+"}", v.Password)
+	return s
+}
+
 type modelMacroConfig struct {
 	Macros MacroList `yaml:"macros"`
 }
@@ -63,7 +88,7 @@ func validateMacro(name string, value any) error {
 	}
 
 	switch name {
-	case "PID", "PORT", "MODEL_ID":
+	case "PID", "PORT", "MODEL_ID", RuntimeMacroPassword, RuntimeMacroPasswordFile:
 		return fmt.Errorf("macro name '%s' is reserved", name)
 	}
 
@@ -336,7 +361,7 @@ func validateConfigMacroUses(raw map[string]any) error {
 			continue
 		}
 		if key != "models" {
-			if err := validateMacroUses(value, key, "", "", false); err != nil {
+			if err := validateMacroUses(value, key, "", ""); err != nil {
 				return err
 			}
 			continue
@@ -352,7 +377,7 @@ func validateConfigMacroUses(raw map[string]any) error {
 				continue
 			}
 			for field, fieldValue := range model {
-				if err := validateMacroUses(fieldValue, "models."+modelID+"."+field, modelID, field, field == "cmdStop"); err != nil {
+				if err := validateMacroUses(fieldValue, "models."+modelID+"."+field, modelID, field); err != nil {
 					return err
 				}
 			}
@@ -361,13 +386,13 @@ func validateConfigMacroUses(raw map[string]any) error {
 	return nil
 }
 
-func validateMacroUses(value any, path, modelID, fieldPath string, allowPID bool) error {
+func validateMacroUses(value any, path, modelID, fieldPath string) error {
 	switch v := value.(type) {
 	case string:
 		matches := macroPatternRegex.FindAllStringSubmatch(v, -1)
 		for _, match := range matches {
 			macroName := match[1]
-			if macroName == "PID" && allowPID {
+			if runtimeMacroAllowed(macroName, modelID, fieldPath) {
 				continue
 			}
 			if modelID != "" {
@@ -403,7 +428,7 @@ func validateMacroUses(value any, path, modelID, fieldPath string, allowPID bool
 			if modelID != "" {
 				childFieldPath = fieldPath + "." + key
 			}
-			if err := validateMacroUses(val, childPath, modelID, childFieldPath, allowPID); err != nil {
+			if err := validateMacroUses(val, childPath, modelID, childFieldPath); err != nil {
 				return err
 			}
 		}
@@ -411,7 +436,7 @@ func validateMacroUses(value any, path, modelID, fieldPath string, allowPID bool
 
 	case []any:
 		for i, val := range v {
-			if err := validateMacroUses(val, fmt.Sprintf("%s[%d]", path, i), modelID, fieldPath, allowPID); err != nil {
+			if err := validateMacroUses(val, fmt.Sprintf("%s[%d]", path, i), modelID, fieldPath); err != nil {
 				return err
 			}
 		}
@@ -421,6 +446,29 @@ func validateMacroUses(value any, path, modelID, fieldPath string, allowPID bool
 		// Scalar types don't contain macros
 		return nil
 	}
+}
+
+// runtimeMacroAllowed reports whether a reserved runtime macro may remain in
+// this model field for substitution when the process starts.
+func runtimeMacroAllowed(name, modelID, fieldPath string) bool {
+	if modelID == "" {
+		return false
+	}
+	switch name {
+	case "PID":
+		return fieldPath == "cmdStop"
+	case RuntimeMacroPassword:
+		switch fieldPath {
+		case "cmd", "cmdStop", "env", "proxy", "checkEndpoint", "upstreamPassword":
+			return true
+		}
+	case RuntimeMacroPasswordFile:
+		switch fieldPath {
+		case "cmd", "cmdStop", "env":
+			return true
+		}
+	}
+	return false
 }
 
 // substituteMacroInValue recursively substitutes a single macro in a value structure

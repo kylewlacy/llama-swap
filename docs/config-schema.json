@@ -54,12 +54,14 @@
                     "enum": [
                         "PID",
                         "PORT",
-                        "MODEL_ID"
+                        "MODEL_ID",
+                        "PASSWORD",
+                        "PASSWORD_FILE"
                     ]
                 }
             },
             "default": {},
-            "description": "A dictionary of string substitutions. Global macros can be used in any configuration value; model macros are scoped to their model. Macro names must be <64 chars, match ^[a-zA-Z0-9_-]+$, and not be PID, PORT, or MODEL_ID. Values can be string, number, or boolean. Macros can reference other macros defined before them."
+            "description": "A dictionary of string substitutions. Global macros can be used in any configuration value; model macros are scoped to their model. Macro names must be <64 chars, match ^[a-zA-Z0-9_-]+$, and not be PID, PORT, MODEL_ID, PASSWORD, or PASSWORD_FILE. Values can be string, number, or boolean. Macros can reference other macros defined before them."
         },
         "timeouts": {
             "type": "object",
@@ -958,12 +960,12 @@
                     "cmd": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Command to run to start the inference server. Macros can be used. Comments allowed with |."
+                        "description": "Command to run to start the inference server. Macros can be used, including the per-start ${PASSWORD} and ${PASSWORD_FILE} runtime macros. Comments allowed with |."
                     },
                     "cmdStop": {
                         "type": "string",
                         "default": "",
-                        "description": "Command to run to stop the model gracefully. Uses ${PID} macro for upstream process id. If empty, default shutdown behavior is used."
+                        "description": "Command to run to stop the model gracefully. Uses ${PID} macro for upstream process id, and resolves ${PASSWORD} and ${PASSWORD_FILE} from the same start. If empty, default shutdown behavior is used."
                     },
                     "name": {
                         "type": "string",
@@ -984,7 +986,7 @@
                             "pattern": "^[A-Z_][A-Z0-9_]*=.*$"
                         },
                         "default": [],
-                        "description": "Array of environment variables to inject into cmd's environment. Each value is a string in ENV_NAME=value format."
+                        "description": "Array of environment variables to inject into cmd's environment. Each value is a string in ENV_NAME=value format. ${PASSWORD} and ${PASSWORD_FILE} are resolved for each start."
                     },
                     "proxy": {
                         "type": "string",
@@ -1086,6 +1088,11 @@
                         "type": "boolean",
                         "default": false,
                         "description": "Strip the client's Authorization and x-api-key headers before proxying to this model's upstream. By default they are forwarded."
+                    },
+                    "upstreamPassword": {
+                        "type": "string",
+                        "default": "",
+                        "description": "Password sent to this model's upstream on proxy requests, health checks and capability probes. When set, it replaces the client's Authorization and x-api-key headers with Authorization: Bearer <value> and x-api-key: <value>. The ${PASSWORD} runtime macro resolves to the per-start random 32-character alphanumeric password. Kept out of redacted config output."
                     },
                     "compat": {
                         "type": "object",

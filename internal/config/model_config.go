@@ -327,6 +327,12 @@ type ModelConfig struct {
 	// x-api-key headers before proxying to the upstream.
 	DisablePassthroughAuth bool `yaml:"disablePassthroughAuth"`
 
+	// UpstreamPassword authenticates llama-swap to the upstream. When set, it
+	// replaces any client Authorization and x-api-key headers with this value
+	// (Bearer and x-api-key) on proxy requests, health checks and capability
+	// probes. ${PASSWORD} resolves to the per-start random secret.
+	UpstreamPassword string `yaml:"upstreamPassword"`
+
 	// Compatibility settings for upstream applications.
 	Compat CompatConfig `yaml:"compat"`
 

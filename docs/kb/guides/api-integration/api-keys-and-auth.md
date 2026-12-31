@@ -3,8 +3,8 @@ title: API keys, access control, and keeping secrets out of your config
 summary: Require API keys with apiKeys or an auth hook chain, limit keys with authFile grants, let keyless requests in with anonymous, store keys as hashes, add grants by source IP, key name or Tailcat node.
 category: guides
 tags: [security, api-keys, auth, authfile, anonymous, grants, roles, grant-hooks, source-ip, tailcat, lan, no-capture, skip-capture, secrets, env, rate-limit, users, permissions, access-control, hash, sha256]
-config_keys: [apiKeys, auth, grants, macros, peers.*.apiKey, peers.*.enablePassthroughAuth, models.*.env, models.*.disablePassthroughAuth, ui.session, ui.session.ttl, ui.session.maxLifetime, ui.session.secret]
-updated: 2026-12-18
+config_keys: [apiKeys, auth, grants, macros, peers.*.apiKey, peers.*.enablePassthroughAuth, models.*.env, models.*.disablePassthroughAuth, models.*.upstreamPassword, ui.session, ui.session.ttl, ui.session.maxLifetime, ui.session.secret]
+updated: 2026-12-30
 ---
 
 # API keys and keeping secrets out of your config
@@ -477,12 +477,44 @@ If a peer starts answering `401` after upgrading, it was relying on the
 client's key: set its `apiKey`, or `enablePassthroughAuth: true` if you
 trust it.
 
+## Temporary per-start password for a local upstream
+
+Set `models.*.upstreamPassword` to authenticate llama-swap to a model's
+upstream without exposing a permanent secret. `${PASSWORD}` expands to a fresh
+random 32-character alphanumeric password on every model start, and
+`upstreamPassword` makes llama-swap send it as both
+`Authorization: Bearer <password>` and `x-api-key: <password>` on proxy
+requests, health checks and capability probes. It replaces any client
+credentials on those requests.
+
+Pass the same secret to the upstream server at startup. `${PASSWORD_FILE}` is
+a temporary `0600` file containing the password, available in `cmd`, `cmdStop`
+and `env` and removed when the model stops:
+
+```yaml
+models:
+  llama:
+    cmd: llama-server --port ${PORT} -m /models/a.gguf --api-key ${PASSWORD}
+    upstreamPassword: "${PASSWORD}"
+  basalt:
+    # Basalt takes --api-key/--api-key-file on the command line only.
+    cmd: basalt serve --config /models/basalt_config.json --api-key-file ${PASSWORD_FILE}
+    upstreamPassword: "${PASSWORD}"
+```
+
+llama.cpp also accepts `${PASSWORD}` in `env` via `LLAMA_API_KEY` or
+`LLAMA_ARG_API_KEY_FILE`; Basalt has no environment variable and its config
+file rejects `api-key`. If `upstreamPassword` is omitted the upstream's health
+check gets `401` and the model never becomes ready. See
+`guides/model-runtime/writing-cmd` for the macro rules and failure modes.
+
 ## What ends up in your config file
 
 Worth being aware of, because config files get pasted into issues and chats:
 
 - `apiKeys` — literal keys, unless you used env macros
 - `peers.*.apiKey` — literal peer keys, same
+- `models.*.upstreamPassword` — literal unless you use `${PASSWORD}` or an env macro
 - `models.*.env` — literal `NAME=value` pairs
 - `models.*.cmd` / `cmdStop` — full command lines, which often carry
   `--api-key` flags and absolute paths

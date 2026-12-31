@@ -3,8 +3,8 @@ title: Writing the cmd for a model
 summary: Minimal model config using cmd and ${PORT}, plus proxy, checkEndpoint loading progress, Docker, and llama-server's --jinja flag.
 category: guides
 tags: [cmd, port, proxy, model-id, check-endpoint, health-check, loading-progress, tools, tool-calling, jinja, llama-server, minimal, configuration, getting-started, docker, container]
-config_keys: [models.*.cmd, models.*.proxy, models.*.checkEndpoint, models.*.env, startPort, healthCheckTimeout]
-updated: 2026-11-04
+config_keys: [models.*.cmd, models.*.cmdStop, models.*.proxy, models.*.checkEndpoint, models.*.env, models.*.upstreamPassword, startPort, healthCheckTimeout]
+updated: 2026-12-30
 ---
 
 # Writing the `cmd` for a model
@@ -49,16 +49,62 @@ cmd: |
   --cache-type-k q8_0
 ```
 
-## The three built-in macros
+## Built-in macros
 
 | macro | expands to | available in |
 | --- | --- | --- |
 | `${PORT}` | a free port assigned to this model, starting at `startPort` (default 5800) | `cmd`, and anywhere else in the model once `cmd` uses it |
 | `${MODEL_ID}` | the model's key from the `models` map | anywhere in the model, and in global macros |
 | `${PID}` | the upstream process id | `cmdStop` only |
+| `${PASSWORD}` | a fresh random 32-character alphanumeric secret for each model start | `cmd`, `cmdStop`, `env`, `proxy`, `checkEndpoint`, `upstreamPassword` |
+| `${PASSWORD_FILE}` | path to a temporary file containing `${PASSWORD}` | `cmd`, `cmdStop`, `env` |
 
-These names are reserved — you cannot define a macro called `PORT`, `PID` or
-`MODEL_ID`.
+These names are reserved — you cannot define a macro called `PORT`, `PID`,
+`MODEL_ID`, `PASSWORD` or `PASSWORD_FILE`.
+
+## Temporary per-start upstream password
+
+`${PASSWORD}` is generated again every time the model starts, and
+`${PASSWORD_FILE}` is created only when that macro is referenced, with mode
+`0600`, and removed when the model stops. Use the same secret on both sides:
+pass it to the upstream server in `cmd` or `env`, and set `upstreamPassword`
+so llama-swap sends it on every request, health check and capability probe.
+
+For llama.cpp, `--api-key` accepts the flag or `LLAMA_API_KEY` in `env`:
+
+```yaml
+models:
+  llama:
+    cmd: llama-server --port ${PORT} --model /models/a.gguf --api-key ${PASSWORD}
+    upstreamPassword: "${PASSWORD}"
+```
+
+Basalt accepts `--api-key` and `--api-key-file` only on the command line; it
+does not read an environment variable and refuses `api-key` in its JSON config
+file. The generated file works for both servers and keeps the secret out of
+the process list:
+
+```yaml
+models:
+  basalt:
+    cmd: basalt serve --config /models/basalt_config.json --api-key-file ${PASSWORD_FILE}
+    upstreamPassword: "${PASSWORD}"
+```
+
+llama.cpp also has `--api-key-file` (and `LLAMA_ARG_API_KEY_FILE`). Both
+`${PASSWORD}` and `${PASSWORD_FILE}` change on every start; do not hardcode
+them or expect them to survive a restart.
+
+Failure modes:
+
+- Without `upstreamPassword`, llama-swap does not send the secret, so the
+  upstream rejects its own health check with 401 and the model never becomes
+  ready (or requests fail with 401 when `checkEndpoint: none`).
+- `upstreamPassword` replaces the client's `Authorization` and `x-api-key`
+  headers, so the client key for llama-swap never reaches the upstream.
+  `disablePassthroughAuth` is implied when `upstreamPassword` is set.
+- `${PASSWORD_FILE}` is only valid in `cmd`, `cmdStop` and `env`;
+  `${PASSWORD}` is rejected in fields that cannot resolve per-start values.
 
 ## `proxy`: when you need it
 
