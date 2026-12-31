@@ -168,7 +168,7 @@ func TestDocs_RealConfigExample_SectionKeys(t *testing.T) {
 	want := []string{
 		"healthCheckTimeout", "logLevel", "logTimeFormat", "logToStdout",
 		"metricsMaxInMemory", "captureBuffer", "ui", "performance", "helpagent", "startPort",
-		"sendLoadingState", "includeAliasesInList", "globalTTL", "unloadTimeout",
+		"sendLoadingState", "includeAliasesInList", "globalTTL", "contentionTTL", "unloadTimeout",
 		"globalConcurrencyLimit", "maxRequestBodyMB", "macros", "apiKeys",
 		"security", "tailcat", "upstream", "profiles", "selectors", "models",
 		"hooks", "routing", "peers",
@@ -215,9 +215,10 @@ func TestDocs_RealSchema_KnownPaths(t *testing.T) {
 	for _, path := range []string{
 		"", "models", "models.*", "models.*.cmd", "models.*.filters",
 		"models.*.capabilities", "models.*.capabilities.tools",
+		"models.*.capacities", "models.*.resize", "models.*.contentionTTL",
 		"routing", "routing.router.use", "peers", "peers.*.apiKey",
 		"tailcat", "tailcat.models", "peers.*.tailcatKey",
-		"profiles", "selectors", "macros", "apiKeys", "globalTTL",
+		"profiles", "selectors", "macros", "apiKeys", "globalTTL", "contentionTTL",
 	} {
 		if _, ok := docs.SchemaFragment(path); !ok {
 			t.Errorf("SchemaFragment(%q) ok = false, want true", path)

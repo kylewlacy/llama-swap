@@ -12,6 +12,10 @@ import (
 const (
 	MODEL_CONFIG_DEFAULT_TTL = -1
 
+	// MODEL_CONFIG_DEFAULT_CONTENTION_TTL means the model inherits the
+	// top-level contentionTTL.
+	MODEL_CONFIG_DEFAULT_CONTENTION_TTL = -1
+
 	// MODEL_CONFIG_DEFAULT_ASYNC_WAIT is in seconds.
 	MODEL_CONFIG_DEFAULT_ASYNC_WAIT = 60
 	MODEL_CONFIG_DEFAULT_PROXY      = "http://localhost:${PORT}"
@@ -291,8 +295,13 @@ type ModelConfig struct {
 
 	// Capacities declares resource usage for the capacity router. Missing pools
 	// consume zero; higher EvictCost favors keeping this model resident.
-	Capacities map[string]int64 `yaml:"capacities"`
-	EvictCost  int64            `yaml:"evict_cost"`
+	Capacities map[string]CapacitySpec `yaml:"capacities"`
+	// Resize declares commands that change a ranged capacity at runtime.
+	Resize map[string]ResizeConfig `yaml:"resize"`
+	// ContentionTTL is the seconds this model may stay resident while a higher
+	// evict_cost model is in contention for its capacity. 0 disables.
+	ContentionTTL int   `yaml:"contentionTTL"`
+	EvictCost     int64 `yaml:"evict_cost"`
 
 	// #179 for /v1/models
 	Name        string `yaml:"name"`
@@ -364,6 +373,7 @@ func (m *ModelConfig) UnmarshalYAML(node *yaml.Node) error {
 		ConcurrencyLimit: 0,
 		Name:             "",
 		Description:      "",
+		ContentionTTL:    MODEL_CONFIG_DEFAULT_CONTENTION_TTL,
 
 		// matches http.DefaultTransport
 		Timeouts: TimeoutsConfig{
@@ -386,12 +396,29 @@ func (m *ModelConfig) UnmarshalYAML(node *yaml.Node) error {
 	for i := 0; i+1 < len(node.Content); i += 2 {
 		key, value := node.Content[i].Value, node.Content[i+1]
 		if key == "capacities" {
-			if err := validateCapacityMap(value, "capacities"); err != nil {
+			if err := validateModelCapacities(value); err != nil {
+				return err
+			}
+		}
+		if key == "resize" {
+			if err := validateModelResize(value); err != nil {
 				return err
 			}
 		}
 		if key == "evict_cost" && value.Tag != "!!int" {
 			return fmt.Errorf("evict_cost must be an integer")
+		}
+		if key == "contentionTTL" {
+			if value.Tag != "!!int" {
+				return fmt.Errorf("contentionTTL must be an integer")
+			}
+			var ttl int64
+			if err := value.Decode(&ttl); err != nil {
+				return err
+			}
+			if ttl < 0 {
+				return fmt.Errorf("contentionTTL must be a nonnegative integer")
+			}
 		}
 	}
 	if err := node.Decode(&defaults); err != nil {

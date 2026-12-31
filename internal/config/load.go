@@ -31,6 +31,13 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	if value, ok := raw["contentionTTL"]; ok {
+		switch value.(type) {
+		case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		default:
+			return Config{}, fmt.Errorf("contentionTTL must be an integer")
+		}
+	}
 
 	var node yaml.Node
 	if err = node.Encode(raw); err != nil {
@@ -81,6 +88,9 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 
 	if config.GlobalTTL < 0 {
 		return Config{}, fmt.Errorf("globalTTL must be >= 0")
+	}
+	if config.ContentionTTL < 0 {
+		return Config{}, fmt.Errorf("contentionTTL must be >= 0")
 	}
 
 	if config.UnloadTimeout < 0 {
@@ -168,6 +178,12 @@ func LoadConfigFromReader(r io.Reader) (Config, error) {
 
 		if modelConfig.UnloadAfter < 0 {
 			return Config{}, fmt.Errorf("model %s: invalid TTL value %d", modelId, modelConfig.UnloadAfter)
+		}
+		if modelConfig.ContentionTTL == MODEL_CONFIG_DEFAULT_CONTENTION_TTL {
+			modelConfig.ContentionTTL = config.ContentionTTL
+		}
+		if modelConfig.ContentionTTL < 0 {
+			return Config{}, fmt.Errorf("model %s: invalid contentionTTL value %d", modelId, modelConfig.ContentionTTL)
 		}
 
 		if modelConfig.Async.Wait < 0 {

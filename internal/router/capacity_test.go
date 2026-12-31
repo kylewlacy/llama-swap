@@ -7,7 +7,10 @@ import (
 	"io"
 	"math/rand"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +18,7 @@ import (
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
 	"github.com/mostlygeek/llama-swap/internal/process"
+	"github.com/mostlygeek/llama-swap/internal/router/scheduler"
 	"github.com/stretchr/testify/require"
 )
 
@@ -22,9 +26,53 @@ import (
 func newCapacityPlanner(total int64, usage map[string]int64, costs map[string]int64) *capacitySwapper {
 	models := make(map[string]config.ModelConfig, len(usage))
 	for id, amount := range usage {
-		models[id] = config.ModelConfig{Capacities: map[string]int64{"ram": amount}, EvictCost: costs[id]}
+		models[id] = config.ModelConfig{Capacities: map[string]config.CapacitySpec{"ram": {Min: amount, Max: amount}}, EvictCost: costs[id]}
 	}
 	return &capacitySwapper{capacity: &config.CapacityConfig{Pools: map[string]int64{"ram": total}}, models: models, logger: logmon.NewWriter(io.Discard)}
+}
+
+type fakeResizeTimer struct {
+	fn       func()
+	canceled bool
+}
+
+type fakeResizeTimers struct {
+	now    time.Time
+	timers []*fakeResizeTimer
+}
+
+func (f *fakeResizeTimers) schedule(_ time.Duration, fn func()) func() {
+	timer := &fakeResizeTimer{fn: fn}
+	f.timers = append(f.timers, timer)
+	return func() { timer.canceled = true }
+}
+
+func newResizePlanner(total int64, models map[string]config.ModelConfig) (*capacitySwapper, *fakeResizeTimers) {
+	timers := &fakeResizeTimers{now: time.Unix(1000, 0)}
+	planner := &capacitySwapper{
+		capacity: &config.CapacityConfig{Pools: map[string]int64{"ram": total}},
+		models:   models,
+		logger:   logmon.NewWriter(io.Discard),
+		now:      func() time.Time { return timers.now },
+		schedule: timers.schedule,
+	}
+	return planner, timers
+}
+
+func resizeModel(cost, min, max int64, contentionTTL int) config.ModelConfig {
+	return config.ModelConfig{
+		EvictCost:     cost,
+		ContentionTTL: contentionTTL,
+		Capacities:    map[string]config.CapacitySpec{"ram": {Min: min, Max: max}},
+		Resize:        map[string]config.ResizeConfig{"ram": {ResizeCmd: "resize"}},
+	}
+}
+
+func applyResizePlan(t *testing.T, planner *capacitySwapper, plan scheduler.ResizePlan) {
+	t.Helper()
+	for _, op := range append(append([]scheduler.ResizeOp(nil), plan.Before...), plan.After...) {
+		planner.ResizeDone(op, nil)
+	}
 }
 
 // TestCapacity_EvictionFor checks feasibility, manual costs, and deterministic
@@ -238,7 +286,9 @@ func TestCapacity_NewRejectsInvalidBudget(t *testing.T) {
 // counting each model's eviction cost once across all pools it consumes.
 func TestCapacity_Pools(t *testing.T) {
 	model := func(cost, ram, gpu0, gpu1 int64) config.ModelConfig {
-		return config.ModelConfig{EvictCost: cost, Capacities: map[string]int64{"ram": ram, "gpu0": gpu0, "gpu1": gpu1}}
+		return config.ModelConfig{EvictCost: cost, Capacities: map[string]config.CapacitySpec{
+			"ram": {Min: ram, Max: ram}, "gpu0": {Min: gpu0, Max: gpu0}, "gpu1": {Min: gpu1, Max: gpu1},
+		}}
 	}
 	for _, tc := range []struct {
 		name          string
@@ -279,9 +329,10 @@ func TestCapacity_ExhaustiveOracle(t *testing.T) {
 					} else {
 						running = append(running, id)
 					}
-					amounts := map[string]int64{}
+					amounts := map[string]config.CapacitySpec{}
 					for p := 0; p < poolCount; p++ {
-						amounts[fmt.Sprint(p)] = int64(rng.Intn(5))
+						amount := int64(rng.Intn(5))
+						amounts[fmt.Sprint(p)] = config.CapacitySpec{Min: amount, Max: amount}
 					}
 					models[id] = config.ModelConfig{EvictCost: int64(rng.Intn(7)), Capacities: amounts}
 					if trial%3 == 0 {
@@ -303,10 +354,10 @@ func TestCapacity_ExhaustiveOracle(t *testing.T) {
 				}
 				fits := func(evict []string) bool {
 					for pool, total := range s.capacity.Pools {
-						used := models["x"].Capacities[pool]
+						used := models["x"].Capacities[pool].Min
 						for _, id := range running {
 							if !slices.Contains(evict, id) {
-								used += models[id].Capacities[pool]
+								used += models[id].Capacities[pool].Min
 							}
 						}
 						if used > total {
@@ -442,4 +493,312 @@ func TestCapacity_EvictionsHonorsContext(t *testing.T) {
 
 	release.Do(func() { close(a.stopBlock) })
 	waitProcessed(t, r.testProcessed, 1)
+}
+
+// TestCapacity_ResizePlan exercises ranged capacities: a target grows from
+// min toward max using free capacity and shrinks only lower evict_cost
+// residents, while admission shrinks anyone needed to fit the target's min.
+func TestCapacity_ResizePlan(t *testing.T) {
+	models := map[string]config.ModelConfig{
+		"high": resizeModel(10, 20, 80, 0),
+		"low":  resizeModel(1, 10, 30, 0),
+		"free": resizeModel(0, 10, 10, 0),
+	}
+
+	t.Run("grows alone from min to max", func(t *testing.T) {
+		planner, _ := newResizePlanner(100, models)
+		plan := planner.PlanFor("high", nil, nil, nil, true)
+		require.Empty(t, plan.Before)
+		require.Equal(t, []scheduler.ResizeOp{{Model: "high", Pool: "ram", From: 20, To: 80}}, plan.After)
+		applyResizePlan(t, planner, plan)
+		require.Empty(t, planner.PlanFor("high", []string{"high"}, nil, nil, false).After)
+	})
+
+	t.Run("grows into free capacity without shrinking higher cost", func(t *testing.T) {
+		planner, _ := newResizePlanner(100, map[string]config.ModelConfig{
+			"high": resizeModel(10, 20, 80, 0),
+			"low":  resizeModel(1, 10, 40, 0),
+		})
+		high := planner.PlanFor("high", nil, nil, nil, true)
+		applyResizePlan(t, planner, high)
+		plan := planner.PlanFor("low", []string{"high"}, nil, nil, true)
+		require.Empty(t, plan.Before)
+		require.Equal(t, []scheduler.ResizeOp{{Model: "low", Pool: "ram", From: 10, To: 20}}, plan.After)
+		applyResizePlan(t, planner, plan)
+	})
+
+	t.Run("shrinks lower cost resident to grow target", func(t *testing.T) {
+		planner, _ := newResizePlanner(80, map[string]config.ModelConfig{
+			"high": resizeModel(10, 20, 70, 0),
+			"low":  resizeModel(1, 10, 30, 0),
+		})
+		low := planner.PlanFor("low", nil, nil, nil, true)
+		applyResizePlan(t, planner, low) // low is at 30
+		plan := planner.PlanFor("high", []string{"low"}, nil, nil, true)
+		require.Equal(t, []scheduler.ResizeOp{{Model: "low", Pool: "ram", From: 30, To: 10}}, plan.Before)
+		require.Equal(t, []scheduler.ResizeOp{{Model: "high", Pool: "ram", From: 20, To: 70}}, plan.After)
+		applyResizePlan(t, planner, plan)
+	})
+
+	t.Run("admission shrinks any resident to fit target min", func(t *testing.T) {
+		planner, _ := newResizePlanner(100, map[string]config.ModelConfig{
+			"high": resizeModel(10, 20, 80, 0),
+			"low":  resizeModel(1, 30, 30, 0),
+		})
+		high := planner.PlanFor("high", nil, nil, nil, true)
+		applyResizePlan(t, planner, high) // high is at 80
+		plan := planner.PlanFor("low", []string{"high"}, nil, nil, true)
+		require.Equal(t, []scheduler.ResizeOp{{Model: "high", Pool: "ram", From: 80, To: 70}}, plan.Before)
+		require.Empty(t, plan.After)
+		applyResizePlan(t, planner, plan)
+	})
+
+	t.Run("failed resize keeps old capacity and retries", func(t *testing.T) {
+		planner, _ := newResizePlanner(100, models)
+		plan := planner.PlanFor("high", nil, nil, nil, true)
+		require.Len(t, plan.After, 1)
+		planner.ResizeDone(plan.After[0], fmt.Errorf("boom"))
+		retry := planner.PlanFor("high", []string{"high"}, nil, nil, false)
+		require.Equal(t, []scheduler.ResizeOp{{Model: "high", Pool: "ram", From: 20, To: 80}}, retry.After)
+	})
+}
+
+// TestCapacity_ContentionTimers checks when lower-cost residents get a
+// contention timer, that expiry unloads them once, and that TTL 0 disables it.
+func TestCapacity_ContentionTimers(t *testing.T) {
+	t.Run("starts once and expires", func(t *testing.T) {
+		planner, timers := newResizePlanner(100, map[string]config.ModelConfig{
+			"high": resizeModel(10, 20, 90, 0),
+			"low":  resizeModel(1, 20, 20, 5),
+		})
+		var expired []string
+		planner.SetOnContentionExpired(func(id string) { expired = append(expired, id) })
+		applyResizePlan(t, planner, planner.PlanFor("low", nil, nil, nil, true))
+		plan := planner.PlanFor("high", []string{"low"}, nil, nil, true)
+		// high gets 100-20 = 80, still below max 90 because low's min blocks it.
+		require.Equal(t, []scheduler.ResizeOp{{Model: "high", Pool: "ram", From: 20, To: 80}}, plan.After)
+		applyResizePlan(t, planner, plan)
+		require.Len(t, timers.timers, 1)
+
+		// Another request while still contended keeps the existing timer.
+		require.Empty(t, planner.PlanFor("high", []string{"high", "low"}, nil, nil, false).After)
+		require.Len(t, timers.timers, 1)
+
+		timers.now = timers.now.Add(5 * time.Second)
+		timers.timers[0].fn()
+		require.Equal(t, []string{"low"}, expired)
+		timers.timers[0].fn()
+		require.Equal(t, []string{"low"}, expired, "expired timer fires once")
+	})
+
+	t.Run("disabled by zero TTL", func(t *testing.T) {
+		planner, timers := newResizePlanner(100, map[string]config.ModelConfig{
+			"high": resizeModel(10, 20, 90, 0),
+			"low":  resizeModel(1, 20, 20, 0),
+		})
+		applyResizePlan(t, planner, planner.PlanFor("low", nil, nil, nil, true))
+		applyResizePlan(t, planner, planner.PlanFor("high", []string{"low"}, nil, nil, true))
+		require.Empty(t, timers.timers)
+	})
+
+	t.Run("equal cost is not contention", func(t *testing.T) {
+		planner, timers := newResizePlanner(100, map[string]config.ModelConfig{
+			"a": resizeModel(5, 20, 90, 5),
+			"b": resizeModel(5, 20, 20, 5),
+		})
+		applyResizePlan(t, planner, planner.PlanFor("b", nil, nil, nil, true))
+		applyResizePlan(t, planner, planner.PlanFor("a", []string{"b"}, nil, nil, true))
+		require.Empty(t, timers.timers)
+	})
+
+	t.Run("cancels when target reaches max", func(t *testing.T) {
+		planner, timers := newResizePlanner(100, map[string]config.ModelConfig{
+			"high": resizeModel(10, 20, 90, 0),
+			"low":  resizeModel(1, 20, 20, 5),
+		})
+		applyResizePlan(t, planner, planner.PlanFor("low", nil, nil, nil, true))
+		applyResizePlan(t, planner, planner.PlanFor("high", []string{"low"}, nil, nil, true))
+		require.Len(t, timers.timers, 1)
+		// Simulate high already at max so low is no longer in contention.
+		planner.ResizeDone(scheduler.ResizeOp{Model: "high", Pool: "ram", From: 80, To: 90}, nil)
+		planner.PlanFor("high", []string{"high", "low"}, nil, nil, false)
+		require.True(t, timers.timers[0].canceled)
+		require.Empty(t, planner.contention)
+	})
+
+	t.Run("unload and failed swap clear state", func(t *testing.T) {
+		planner, timers := newResizePlanner(100, map[string]config.ModelConfig{
+			"high": resizeModel(10, 20, 90, 0),
+			"low":  resizeModel(1, 20, 20, 5),
+		})
+		applyResizePlan(t, planner, planner.PlanFor("low", nil, nil, nil, true))
+		applyResizePlan(t, planner, planner.PlanFor("high", []string{"low"}, nil, nil, true))
+		require.Len(t, timers.timers, 1)
+		planner.OnUnload([]string{"low"})
+		require.True(t, timers.timers[0].canceled)
+		require.Empty(t, planner.contention)
+		require.NotContains(t, planner.current, "low")
+
+		planner.OnSwapDone("high", fmt.Errorf("start failed"))
+		require.NotContains(t, planner.current, "high")
+	})
+
+	t.Run("zero-min resident is shrunk instead of contended", func(t *testing.T) {
+		planner, timers := newResizePlanner(100, map[string]config.ModelConfig{
+			"high": resizeModel(10, 20, 100, 0),
+			"low":  resizeModel(1, 0, 20, 5),
+		})
+		applyResizePlan(t, planner, planner.PlanFor("low", nil, nil, nil, true))
+		plan := planner.PlanFor("high", []string{"low"}, nil, nil, true)
+		require.Equal(t, []scheduler.ResizeOp{{Model: "low", Pool: "ram", From: 20, To: 0}}, plan.Before)
+		require.Equal(t, []scheduler.ResizeOp{{Model: "high", Pool: "ram", From: 20, To: 100}}, plan.After)
+		applyResizePlan(t, planner, plan)
+		require.Empty(t, timers.timers)
+	})
+}
+
+// TestCapacity_ResizeCommandString checks direction selection and placeholder
+// expansion for generated resize commands.
+func TestCapacity_ResizeCommandString(t *testing.T) {
+	both := config.ResizeConfig{ResizeCmd: "set ${OLD_CAPACITY} ${NEW_CAPACITY}"}
+	got, err := resizeCommandString(both, 10, 20)
+	require.NoError(t, err)
+	require.Equal(t, "set 10 20", got)
+	got, err = resizeCommandString(both, 20, 10)
+	require.NoError(t, err)
+	require.Equal(t, "set 20 10", got)
+
+	paired := config.ResizeConfig{GrowCmd: "grow ${NEW_CAPACITY}", ShrinkCmd: "shrink ${OLD_CAPACITY}"}
+	got, err = resizeCommandString(paired, 10, 20)
+	require.NoError(t, err)
+	require.Equal(t, "grow 20", got)
+	got, err = resizeCommandString(paired, 20, 10)
+	require.NoError(t, err)
+	require.Equal(t, "shrink 20", got)
+	_, err = resizeCommandString(paired, 10, 10)
+	require.Error(t, err)
+}
+
+// TestCapacity_ResizeHelperProcess is a subprocess helper for resize
+// execution tests. It appends the old and new capacity arguments to the file
+// named by LLAMA_SWAP_RESIZE_LOG.
+func TestCapacity_ResizeHelperProcess(t *testing.T) {
+	if os.Getenv("LLAMA_SWAP_RESIZE_HELPER") != "1" {
+		return
+	}
+	idx := slices.Index(os.Args, "--")
+	if idx < 0 || len(os.Args) < idx+3 {
+		t.Fatalf("helper args: %v", os.Args)
+	}
+	file, err := os.OpenFile(os.Getenv("LLAMA_SWAP_RESIZE_LOG"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if _, err := fmt.Fprintf(file, "%s %s\n", os.Args[idx+1], os.Args[idx+2]); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func resizeHelperModel(cost, min, max int64, contentionTTL int, logPath string) config.ModelConfig {
+	command := fmt.Sprintf("%q -test.run=TestCapacity_ResizeHelperProcess -- ${OLD_CAPACITY} ${NEW_CAPACITY}", os.Args[0])
+	return config.ModelConfig{
+		EvictCost:     cost,
+		ContentionTTL: contentionTTL,
+		Capacities:    map[string]config.CapacitySpec{"ram": {Min: min, Max: max}},
+		Resize:        map[string]config.ResizeConfig{"ram": {ResizeCmd: command}},
+		Env:           []string{"LLAMA_SWAP_RESIZE_HELPER=1", "LLAMA_SWAP_RESIZE_LOG=" + logPath},
+	}
+}
+
+func readResizeLog(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return ""
+	}
+	require.NoError(t, err)
+	return string(data)
+}
+
+// TestCapacity_ResizeExecution checks swap-time shrinks, post-load growth, and
+// fast-path growth when an unloaded model frees capacity.
+func TestCapacity_ResizeExecution(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "resize.log")
+	aConf := resizeHelperModel(10, 20, 90, 0, logPath)
+	bConf := config.ModelConfig{
+		EvictCost:  20,
+		Capacities: map[string]config.CapacitySpec{"ram": {Min: 50, Max: 50}},
+	}
+	conf := config.Config{
+		HealthCheckTimeout: 5,
+		Models:             map[string]config.ModelConfig{"a": aConf, "b": bConf},
+	}
+	capacity := &config.CapacityConfig{Pools: map[string]int64{"ram": 100}}
+	planner := &capacitySwapper{capacity: capacity, models: conf.Models, logger: logmon.NewWriter(io.Discard)}
+	a, b := newFakeProcess("a"), newFakeProcess("b")
+	a.autoReady, b.autoReady = true, true
+	r := newTestBaseWithConfig(t, conf, map[string]process.Process{"a": a, "b": b}, planner)
+
+	request := func(id string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, newRequest(id))
+		require.Equal(t, 200, w.Code)
+	}
+	request("a")
+	require.Equal(t, "20 90\n", readResizeLog(t, logPath))
+
+	request("b")
+	require.Equal(t, "20 90\n90 50\n", readResizeLog(t, logPath))
+
+	r.Unload(time.Second, "b")
+	request("a")
+	require.Eventually(t, func() bool {
+		return strings.Contains(readResizeLog(t, logPath), "50 90\n")
+	}, 3*time.Second, 10*time.Millisecond)
+}
+
+// TestCapacity_ContentionTTLUnloadsModel checks that a contending lower-cost
+// resident unloads after its contentionTTL and the higher-cost model then grows.
+func TestCapacity_ContentionTTLUnloadsModel(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "resize.log")
+	highConf := resizeHelperModel(10, 20, 90, 0, logPath)
+	lowConf := config.ModelConfig{
+		EvictCost:     1,
+		ContentionTTL: 1,
+		Capacities:    map[string]config.CapacitySpec{"ram": {Min: 20, Max: 20}},
+	}
+	conf := config.Config{
+		HealthCheckTimeout: 5,
+		Models:             map[string]config.ModelConfig{"high": highConf, "low": lowConf},
+	}
+	capacity := &config.CapacityConfig{Pools: map[string]int64{"ram": 100}}
+	planner := &capacitySwapper{capacity: capacity, models: conf.Models, logger: logmon.NewWriter(io.Discard)}
+	high, low := newFakeProcess("high"), newFakeProcess("low")
+	high.autoReady, low.autoReady = true, true
+	r := newTestBaseWithConfig(t, conf, map[string]process.Process{"high": high, "low": low}, planner)
+	planner.SetOnContentionExpired(func(id string) { r.Unload(0, id) })
+
+	request := func(id string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, newRequest(id))
+		require.Equal(t, 200, w.Code)
+	}
+	request("low")
+	request("high")
+	require.Equal(t, process.StateReady, high.State())
+	require.Equal(t, "20 80\n", readResizeLog(t, logPath))
+
+	require.Eventually(t, func() bool {
+		return low.State() == process.StateStopped
+	}, 3*time.Second, 20*time.Millisecond)
+
+	request("high")
+	require.Eventually(t, func() bool {
+		return strings.Contains(readResizeLog(t, logPath), "80 90\n")
+	}, 3*time.Second, 10*time.Millisecond)
 }

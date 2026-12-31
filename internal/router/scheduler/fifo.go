@@ -125,6 +125,7 @@ func (s *FIFO) OnRequest(req HandlerReq) {
 	// (3) Fast path: ready, nothing to evict, and nobody is evicting us.
 	if state == process.StateReady && len(evict) == 0 && !collidesWith(req.Model, evict, s.active) {
 		s.logger.Debugf("%s: fast-path serving model %s (already ready)", s.name, req.Model)
+		s.applyResizePlan(req.Model, running, evict, false)
 		s.grantHandler(req, req.Model)
 		return
 	}
@@ -145,7 +146,7 @@ func (s *FIFO) OnRequest(req HandlerReq) {
 
 	// (6) Start a new (possibly parallel) swap.
 	s.logger.Debugf("%s: starting swap for model %s, evicting %v", s.name, req.Model, evict)
-	s.startSwap(req, evict, running)
+	s.startSwap(req, evict, running, s.planResize(req.Model, running, evict, state != process.StateReady))
 }
 
 // OnCancel removes a request whose client has disconnected from the queue and
@@ -209,6 +210,9 @@ func (s *FIFO) OnSwapDone(ev SwapDone) {
 			s.grantHandler(w, ev.ModelID)
 		}
 	}
+	if lifecycle, ok := s.planner.(Lifecycle); ok {
+		lifecycle.OnSwapDone(ev.ModelID, ev.Err)
+	}
 
 	s.drainQueue()
 }
@@ -269,6 +273,9 @@ func (s *FIFO) OnUnload(targets []string, timeout time.Duration) {
 	// intentionally NOT cleared here: each dying handler will fire its tracked
 	// serve and reach OnServeDone in the normal way.
 	s.effects.StopProcesses(timeout, targets)
+	if lifecycle, ok := s.planner.(Lifecycle); ok {
+		lifecycle.OnUnload(targets)
+	}
 
 	// Removing entries from active above may have unblocked queued requests
 	// that previously collided with the now-cancelled swaps.
@@ -404,7 +411,7 @@ func (s *FIFO) limit(modelID string) int {
 
 // startSwap records the swap as active and launches it via Effects. It passes
 // the same running set and in-flight counts to the planner for logging.
-func (s *FIFO) startSwap(initial HandlerReq, evict, running []string) {
+func (s *FIFO) startSwap(initial HandlerReq, evict, running []string, plan ResizePlan) {
 	s.nextGeneration++
 	sw := &activeSwap{
 		modelID:    initial.Model,
@@ -414,7 +421,23 @@ func (s *FIFO) startSwap(initial HandlerReq, evict, running []string) {
 	}
 	s.active[initial.Model] = sw
 	s.planner.OnSwapStart(initial.Model, running, s.inFlight)
-	sw.cancel = s.effects.StartSwap(initial.Model, sw.generation, evict)
+	sw.cancel = s.effects.StartSwap(initial.Model, sw.generation, evict, plan)
+}
+
+// planResize asks planners that support resizing for a plan for this request.
+func (s *FIFO) planResize(target string, running, evict []string, starting bool) ResizePlan {
+	if resizer, ok := s.planner.(ResizePlanner); ok {
+		return resizer.PlanFor(target, running, s.inFlight, evict, starting)
+	}
+	return ResizePlan{}
+}
+
+// applyResizePlan starts plan operations for an already-ready target.
+func (s *FIFO) applyResizePlan(target string, running, evict []string, starting bool) {
+	plan := s.planResize(target, running, evict, starting)
+	if !plan.Empty() {
+		s.effects.StartResize(plan)
+	}
 }
 
 // enqueue inserts req into the queue in priority order: it goes just before the
@@ -461,6 +484,7 @@ func (s *FIFO) drainQueue() {
 		evict := s.planner.EvictionFor(req.Model, running, s.inFlight)
 		if state == process.StateReady && len(evict) == 0 && !collidesWith(req.Model, evict, s.active) {
 			s.logger.Debugf("%s: queued request for model %s now served fast-path", s.name, req.Model)
+			s.applyResizePlan(req.Model, running, evict, false)
 			s.grantHandler(req, req.Model)
 			continue
 		}
@@ -473,7 +497,7 @@ func (s *FIFO) drainQueue() {
 			continue
 		}
 		s.logger.Debugf("%s: queued request for model %s now starting swap, evicting %v", s.name, req.Model, evict)
-		s.startSwap(req, evict, running)
+		s.startSwap(req, evict, running, s.planResize(req.Model, running, evict, state != process.StateReady))
 	}
 	s.queued = remaining
 	broadcastQueuePositions(s.queued)
